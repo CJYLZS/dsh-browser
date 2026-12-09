@@ -983,9 +983,25 @@ function dialogOptions(args: {
 const WAIT_PARAMETERS = {
   url: { type: 'string', description: 'Wait until the address the page shows contains this text, without regard to case.' },
   enabled: { type: 'boolean', description: 'Wait until the element this call names can take a press: it is on the page and the page does not say it is disabled. Give it with text, role+name, or selector — an address or a fixed time has nothing to be enabled.' },
-  time: { type: 'integer', description: 'Wait this many milliseconds with nothing to observe — the last resort, for a page that cannot be asked anything yet. Prefer a condition: a condition returns the moment it holds, and reports what the page did meanwhile.' },
-  timeoutMs: { type: 'integer', description: `How long to wait before reporting that the condition has not held, in milliseconds; default ${String(WAIT_DEFAULT_MS)}, at most ${String(WAIT_MAX_MS)}. The result says which happened either way, so a timeout is an answer rather than a failure.` },
+  time: { type: 'integer', description: `Wait this many milliseconds with nothing to observe — the last resort, for a page that cannot be asked anything yet. Prefer a condition: a condition returns the moment it holds, and reports what the page did meanwhile. At most ${String(WAIT_MAX_MS)}, and it is the budget of the call when no timeoutMs is given.` },
+  timeoutMs: { type: 'integer', description: `How long to wait before reporting that the condition has not held, in milliseconds; default ${String(WAIT_DEFAULT_MS)} — or the value of time when only time is given — and at most ${String(WAIT_MAX_MS)}. The result says which happened either way, so a timeout is an answer rather than a failure.` },
 } as const
+
+/**
+ * The budget a wait is given, from the two parameters that share it.
+ *
+ * `time` and `timeoutMs` are one budget written two ways: a fixed wait has to be
+ * able to last as long as it was asked to, so a call that gives only `time` is
+ * given exactly that. The old default of ten seconds made
+ * `browser_wait({ time: 19000 })` fail for asking for one thing, which is the
+ * opposite of what the default is for. An explicit `timeoutMs` still wins, and
+ * still has to cover `time`.
+ * @param args - the call's arguments.
+ * @returns the budget in milliseconds.
+ */
+export function waitBudget(args: { readonly time?: number; readonly timeoutMs?: number }): number {
+  return args.timeoutMs ?? args.time ?? WAIT_DEFAULT_MS
+}
 
 /**
  * The condition a wait declared.
@@ -994,7 +1010,7 @@ const WAIT_PARAMETERS = {
  * @throws {Error} when nothing was named, when more than one thing was, or when
  * the budget asked for cannot be honoured.
  */
-function waitCondition(args: {
+export function waitCondition(args: {
   readonly role?: string
   readonly name?: string
   readonly text?: string
@@ -1027,7 +1043,7 @@ function waitCondition(args: {
       + 'while something else was being waited for',
     )
   }
-  const timeoutMs = args.timeoutMs ?? WAIT_DEFAULT_MS
+  const timeoutMs = waitBudget(args)
   if (timeoutMs <= 0) {
     throw new Error(`dsh-browser: browser_wait needs a positive timeoutMs, not ${String(timeoutMs)}`)
   }
@@ -1353,7 +1369,8 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       ...TARGET_ID_PARAMETER,
       value: { type: 'string', description: 'The text to insert; non-Latin text is inserted as characters, not keystrokes. This is the content, not a way to find the element — that is text.' },
       key: { type: 'string', description: 'Key or chord to press after the text, such as Enter, Escape, or Control+A.' },
-      clear: { type: 'boolean', description: 'Whether to replace the focused field\'s current content first; defaults to true, and needs an element to act on.' },
+      clear: { type: 'boolean', description: 'Whether to replace the focused field\'s current content first; defaults to true, and needs an element to act on. An <input> or <textarea> is cleared by selecting its value; a contenteditable is cleared with select-all and Backspace, because it has no value to select.' },
+      mode: { type: 'string', enum: ['type', 'paste'], description: 'How the text goes in. type (the default) inserts it as characters. paste offers it to the page as a paste event with the text on the event\'s own clipboard data, which is what rich-text editors (Draft.js, Lexical, ProseMirror) need: they keep their own document model and only commit blocks they parsed from a paste, so multi-line text keeps its paragraphs instead of collapsing into one. A page with no paste handler still gets the text, inserted the plain way.' },
       ...DIALOG_PARAMETERS,
     },
     output: {
@@ -1392,6 +1409,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
           return await browser.type(target, args.value ?? '', {
             ...args.clear === undefined ? {} : { clear: args.clear },
             ...args.key === undefined ? {} : { key: args.key },
+            ...args.mode === undefined ? {} : { mode: args.mode },
             ...dialogOptions(args),
           })
         })
@@ -1502,7 +1520,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       const report = await cancelable(browser, exec.signal, `waiting for ${waitedFor(args)}`, async () => {
         await actOnPage(browser, args.targetId)
         return await browser.wait(condition, {
-          timeoutMs: args.timeoutMs ?? WAIT_DEFAULT_MS,
+          timeoutMs: waitBudget(args),
           ...dialogOptions(args),
         })
       })

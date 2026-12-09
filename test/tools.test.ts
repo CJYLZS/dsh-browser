@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actionText, changedText, changesText, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, waitText } from '../src/tools/index.ts'
+import { actionText, changedText, changesText, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, waitBudget, waitCondition, waitText } from '../src/tools/index.ts'
 import type { ActionReport, TabSummary } from '../src/browser/session-browser.ts'
 import type { ImageRef } from '../src/tools/attach.ts'
 
@@ -255,6 +255,28 @@ test('a wait on an address and a fixed wait each say what they waited for', () =
     }),
     /^Waited 8\.0 s \(a fixed wait\)\./,
   )
+})
+
+test('a fixed wait is given its own length as the budget', () => {
+  // `browser_wait({ time: 19000 })` used to be refused by a budget it never
+  // mentioned: the default 10 s. `time` and `timeoutMs` are one budget, so a
+  // call that gives only the length has already given the whole answer.
+  assert.equal(waitBudget({ time: 19_000 }), 19_000)
+  assert.equal(waitBudget({}), 10_000)
+  // An explicit budget still wins, and still has to be the larger of the two.
+  assert.equal(waitBudget({ time: 3_000, timeoutMs: 25_000 }), 25_000)
+  assert.deepEqual(waitCondition({ time: 19_000 }), { timeMs: 19_000 })
+})
+
+test('a fixed wait that outlasts a budget it was given is still refused', () => {
+  // The two numbers being one budget is why the conflict is worth naming: a wait
+  // that would be cut off before its own end reports a timeout that never was.
+  assert.throws(
+    () => waitCondition({ time: 19_000, timeoutMs: 5_000 }),
+    /they are the same budget/,
+  )
+  // A derived budget is a budget like any other, so the wait cap still holds.
+  assert.throws(() => waitCondition({ time: 31_000 }), /waits at most 30000 ms/)
 })
 
 test('a wait result carries what the page changed while it waited', () => {

@@ -11,7 +11,14 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
 import { BrowserPool } from '../src/browser/pool.ts'
-import { SessionBrowser } from '../src/browser/session-browser.ts'
+import {
+  SessionBrowser,
+  contentEditableProbe,
+  pasteProbe,
+  selectFocusedProbe,
+  selectorProbe,
+  typedProbe,
+} from '../src/browser/session-browser.ts'
 import { formatPageInfo } from '../src/browser/page-info.ts'
 import { fakeLauncher, HEADFUL_UA, type FakeLaunch, type FakePage } from './support/browser.ts'
 
@@ -2402,3 +2409,580 @@ test('a document that freezes between arming and reading does not hang the actio
   assert.deepEqual([...report.changed], [])
   assert.equal(report.mutations, 0)
 })
+
+test('clearing a contenteditable selects all and deletes, because select() does nothing there', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  // A rich-text editor has no value to select: `activeElement.select()` is a
+  // no-op on a contenteditable, so the old blocks would survive and the new text
+  // would land beside them. The clear a person would make is the keyboard one.
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('isContentEditable')) return { result: { value: true } }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.type('e1', 'hello')
+  const presses = page.cdp.method('Input.dispatchKeyEvent')
+    .map(call => call.params)
+    .filter(params => params['type'] === 'rawKeyDown' || params['type'] === 'keyDown')
+  // The select-all chord follows the platform the browser runs on: Meta on
+  // macOS, Control everywhere else.
+  assert.equal(presses[0]?.['key'], 'a')
+  assert.equal(presses[0]?.['modifiers'], process.platform === 'darwin' ? 4 : 2)
+  assert.equal(presses[1]?.['key'], 'Backspace')
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.equal(
+    evaluations.some(expression => expression.includes('.select?.()')),
+    false,
+    'a contenteditable was "cleared" with a selection that does nothing',
+  )
+  assert.deepEqual(page.cdp.method('Input.insertText')[0]?.params, { text: 'hello' })
+})
+
+test('an ordinary input is still cleared by selecting its value', async () => {
+  // The contenteditable clear must not have replaced the one that works on a
+  // real field: select() is the whole of replacing an input's value.
+  const { browser, page } = await started()
+  await browser.snapshot()
+  await browser.type('e1', 'hello')
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.ok(evaluations.some(expression => expression.includes('.select?.()')))
+  assert.deepEqual(page.cdp.method('Input.dispatchKeyEvent'), [], 'a plain field was cleared with keys')
+})
+
+test('paste mode offers the text to the page, and a page that takes it gets nothing else', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  // The page handled the paste itself: an editor that parsed the payload has
+  // written the text, and inserting it again would duplicate it.
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'handled' } }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.type('e1', 'first\n\nsecond', { mode: 'paste' })
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  const paste = evaluations.find(expression => expression.includes('ClipboardEvent'))
+  assert.ok(paste !== undefined, 'paste mode inserted the characters without offering a paste')
+  assert.match(String(paste), /'text\/plain'/)
+  assert.equal(String(paste).includes(JSON.stringify('first\n\nsecond')), true)
+  assert.deepEqual(page.cdp.method('Input.insertText'), [], 'the text was inserted as well as pasted')
+})
+
+test('paste mode still works on a page that takes no pastes', async () => {
+  // A plain `<input>` has no paste handler, so the page says it did nothing with
+  // the event. The characters go in the ordinary way rather than nowhere.
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'untouched' } }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.type('e1', 'plain', { mode: 'paste' })
+  assert.deepEqual(page.cdp.method('Input.insertText')[0]?.params, { text: 'plain' })
+})
+
+test('a >>> selector is one the page can be asked, and is walked like any other', async () => {
+  const { browser, page } = await started()
+  // The page-side walk does the piercing; what this proves is the path from a
+  // caller's selector to that walk, including the selector's own step syntax.
+  answerSelectors(page, { 'shreddit-composer >>> textarea': [99] })
+  const report = await browser.click({ selector: 'shreddit-composer >>> textarea' })
+  assert.equal(report.element?.role, 'div')
+  assert.equal(page.cdp.method('Input.dispatchMouseEvent').length, 3)
+})
+
+/** A page with a hidden twin of one control: the `0x0` node a template leaves. */
+const HIDDEN_TWIN_TREE = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Composer' }, childIds: ['2', '3'] },
+    { nodeId: '2', role: { value: 'textbox' }, name: { value: 'Reply' }, backendDOMNodeId: 71 },
+    { nodeId: '3', role: { value: 'textbox' }, name: { value: 'Reply' }, backendDOMNodeId: 72 },
+  ],
+}
+
+/**
+ * Answer the visibility question per candidate, and the press question the same
+ * way every other test does.
+ * @param page - the fake page to answer on.
+ * @param visible - the backend node ids the page says are drawn.
+ */
+function answerVisibility(page: FakePage, visible: readonly number[]): void {
+  page.cdp.answers.set('DOM.resolveNode', (params: Record<string, unknown>) => ({
+    object: { objectId: `node-${String(params['backendNodeId'])}` },
+  }))
+  page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => {
+    const declaration = String(params['functionDeclaration'] ?? '')
+    if (declaration.includes('visibility')) {
+      const id = Number(/^node-(\d+)$/u.exec(String(params['objectId'] ?? ''))?.[1] ?? -1)
+      return { result: { value: visible.includes(id) } }
+    }
+    return { result: { value: PRESS } }
+  })
+}
+
+test('an invisible duplicate does not make one visible control ambiguous', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', HIDDEN_TWIN_TREE)
+  // The second candidate has no box: the page says only the first is drawn.
+  answerVisibility(page, [71])
+  const report = await browser.click({ role: 'textbox', name: 'Reply' })
+  assert.deepEqual(report.element, { role: 'textbox', name: 'Reply' })
+  assert.deepEqual(
+    page.cdp.method('DOM.scrollIntoViewIfNeeded')[0]?.params,
+    { backendNodeId: 71 },
+    'the click was aimed at the candidate that is not drawn',
+  )
+  assert.equal(page.cdp.method('Input.dispatchMouseEvent').length, 3)
+})
+
+test('when every candidate is invisible they all stay, so a hidden input still resolves', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', HIDDEN_TWIN_TREE)
+  // Nothing is drawn — the deliberate shape of a hidden `<input type="file">`,
+  // or of a control a page reveals later. Dropping them all would make the
+  // question unanswerable instead of reporting the two the page actually holds.
+  answerVisibility(page, [])
+  await assert.rejects(() => browser.click({ role: 'textbox', name: 'Reply' }), /matches 2 elements/)
+  assert.deepEqual(page.cdp.method('Input.dispatchMouseEvent'), [])
+})
+
+// ---- The probes that run inside the page --------------------------------
+//
+// `>>>` and paste are both questions the page answers, so what can be wrong is
+// the JavaScript string rather than the protocol around it. These drive the
+// probe's own source against a page faked down to the properties it reads, the
+// way `settle-probe.test.ts` does for the mutation summary.
+
+/** A node of the fake page the selector probe walks. */
+interface ProbeNode {
+  /** Child nodes in the light tree. */
+  readonly children: ProbeNode[]
+  /** The open shadow root this node hosts, when it hosts one. */
+  readonly shadowRoot: { readonly children: ProbeNode[]; querySelectorAll(selector: string): ProbeNode[] } | null
+  /**
+   * The frames inside this node; a real element has this call, and the probe
+   * uses it to step into a frame's document.
+   * @param selector - what to look for, always `iframe, frame` here.
+   * @returns the frames, none in this fake.
+   */
+  querySelectorAll(selector: string): ProbeNode[]
+  /**
+   * Whether this node answers one selector, standing in for a real match engine.
+   * @param selector - what the caller wrote.
+   * @returns whether this node matches it.
+   */
+  matches(selector: string): boolean
+}
+
+/**
+ * Build one node of the fake page.
+ * @param tag - the selector this node answers to, and its name in a failure.
+ * @param options - extra selectors it answers to, light children, and shadow children.
+ * @returns the node.
+ */
+function probeNode(
+  tag: string,
+  options: { selectors?: string[]; children?: ProbeNode[]; shadow?: ProbeNode[] } = {},
+): ProbeNode {
+  const selectors = new Set<string>([tag, ...options.selectors ?? []])
+  return {
+    children: options.children ?? [],
+    shadowRoot: options.shadow === undefined ? null : {
+      children: options.shadow,
+      querySelectorAll: () => [],
+    },
+    querySelectorAll: () => [],
+    matches: (selector: string) => selectors.has(selector),
+  }
+}
+
+/**
+ * A page the selector probe can walk: no frames, and a selector validator that
+ * refuses the segments this test declares invalid.
+ * @param children - the document's element children.
+ * @param refused - selectors the page cannot parse.
+ * @returns the fake document.
+ */
+function probePage(children: ProbeNode[], refused: readonly string[] = []): Record<string, unknown> {
+  return {
+    children,
+    querySelectorAll: () => [],
+    createDocumentFragment: () => ({
+      querySelector: (selector: string) => {
+        if (refused.includes(selector)) throw new SyntaxError(`${selector} is not a valid selector`)
+        return null
+      },
+    }),
+  }
+}
+
+/**
+ * Evaluate a probe expression against a fake page.
+ * @param expression - the source a probe builder returned.
+ * @param page - the fake page, which also receives the slot the matches are left in.
+ * @returns the number the probe answered, and the matches it left behind.
+ */
+function runSelectorProbe(expression: string, page: Record<string, unknown>): { count: number; matches: ProbeNode[] } {
+  const run = new Function('globalThis', 'document', `return (${expression})`) as unknown as
+    (globalThis: unknown, document: unknown) => number
+  const count = run(page, page['document'])
+  return { count, matches: (page['__matches'] ?? []) as ProbeNode[] }
+}
+
+test('a >>> segment searches inside the shadow root a descendant selector cannot reach', () => {
+  // The shape Reddit's and Bilibili's composers have: the field lives in the
+  // shadow root of a custom element, so `shreddit-composer textarea` asks
+  // `matches()` a question CSS answers "no" to. `>>>` says the two steps.
+  const field = probeNode('textarea')
+  const host = probeNode('shreddit-composer', { shadow: [field] })
+  const crossed = runSelectorProbe(selectorProbe('shreddit-composer >>> textarea', '__matches'), {
+    document: probePage([host]),
+  })
+  assert.equal(crossed.count, 1)
+  assert.equal(crossed.matches[0], field)
+  // Without `>>>` the selector keeps its old meaning: it finds the host, and
+  // nothing inside it, because that is what one CSS selector is.
+  const plain = runSelectorProbe(selectorProbe('shreddit-composer', '__matches'), {
+    document: probePage([host]),
+  })
+  assert.equal(plain.count, 1)
+  assert.equal(plain.matches[0], host)
+})
+
+test('each >>> segment is searched inside what the one before it matched', () => {
+  // Two boundaries, and a light-DOM step between them: the later segment must
+  // start from the host the earlier one found, not from the document again.
+  const field = probeNode('.reply-field')
+  const wrapper = probeNode('.composer-body', { shadow: [field] })
+  const outer = probeNode('shreddit-composer', { shadow: [wrapper] })
+  const other = probeNode('textarea', { selectors: ['.reply-field'] })
+  const answer = runSelectorProbe(
+    selectorProbe('shreddit-composer >>> .composer-body >>> .reply-field', '__matches'),
+    { document: probePage([outer, other]) },
+  )
+  assert.equal(answer.count, 1, 'a later segment escaped the host the earlier one matched')
+  assert.equal(answer.matches[0], field)
+})
+
+test('a >>> path is validated segment by segment, so a typo in the last one is a bad selector', () => {
+  const page = { document: probePage([probeNode('host', { shadow: [probeNode('textarea')] })], ['textarea#1bad']) }
+  // "no element matches" would send the caller looking for another element when
+  // what is wrong is the question — the same rule a single selector follows.
+  assert.throws(
+    () => runSelectorProbe(selectorProbe('host >>> textarea#1bad', '__matches'), page),
+    /is not a valid selector/,
+  )
+})
+
+/** The event a page's own paste handler receives from the probe. */
+class FakeClipboardEvent {
+  /** The event type the page sees. */
+  readonly type: string
+  /** Whether the event bubbles. */
+  readonly bubbles: boolean
+  /** Whether the event can be cancelled. */
+  readonly cancelable: boolean
+  /** The payload the page reads, when it has one. */
+  readonly clipboardData: FakeDataTransfer | null
+  /** Whether the page called `preventDefault()`. */
+  defaultPrevented = false
+  /**
+   * @param type - the event type.
+   * @param init - the fields the probe passed.
+   */
+  constructor(type: string, init: { bubbles?: boolean; cancelable?: boolean; clipboardData?: FakeDataTransfer } = {}) {
+    this.type = type
+    this.bubbles = init.bubbles === true
+    this.cancelable = init.cancelable === true
+    this.clipboardData = init.clipboardData ?? null
+  }
+  /** Mark the event as taken by the page. */
+  preventDefault(): void { this.defaultPrevented = true }
+}
+
+/** The clipboard payload a paste event carries, with no OS clipboard behind it. */
+class FakeDataTransfer {
+  /** What the event says was pasted, by format. */
+  readonly data = new Map<string, string>()
+  /**
+   * @param format - the media type, e.g. `text/plain`.
+   * @param value - the text.
+   */
+  setData(format: string, value: string): void { this.data.set(format, value) }
+}
+
+/**
+ * Run the paste probe against a fake page.
+ * @param value - the text to offer as a paste.
+ * @param options - whether the page takes the paste, whether its editing command
+ * succeeds, and whether there is anything focused.
+ * @returns what the probe answered, the events it dispatched, and the editing commands it ran.
+ */
+function runPasteProbe(value: string, options: {
+  prevent?: boolean
+  insert?: boolean
+  focused?: boolean
+} = {}): { answer: unknown; events: FakeClipboardEvent[]; commands: { command: string; text: string }[] } {
+  const events: FakeClipboardEvent[] = []
+  const commands: { command: string; text: string }[] = []
+  const active = options.focused === false ? null : {
+    dispatchEvent: (event: FakeClipboardEvent) => {
+      events.push(event)
+      if (options.prevent === true) event.preventDefault()
+      return !event.defaultPrevented
+    },
+  }
+  const document = {
+    activeElement: active,
+    execCommand: (command: string, _ui: boolean, text: string) => {
+      commands.push({ command, text })
+      return options.insert !== false
+    },
+  }
+  return { answer: runInPage(pasteProbe(value), document), events, commands }
+}
+
+/**
+ * Evaluate one in-page probe against a fake document.
+ * @param expression - the source a probe builder returned.
+ * @param document - the fake document the probe sees as the page.
+ * @returns what the probe answered.
+ */
+function runInPage(expression: string, document: Record<string, unknown>): unknown {
+  const run = new Function(
+    'globalThis',
+    'DataTransfer',
+    'ClipboardEvent',
+    `return (${expression})`,
+  ) as unknown as (globalThis: unknown, data: unknown, event: unknown) => unknown
+  return run({ document }, FakeDataTransfer, FakeClipboardEvent)
+}
+
+test('paste mode offers the text to the page as a paste event of its own', () => {
+  const handed = runPasteProbe('first\n\nsecond', { prevent: true })
+  assert.equal(handed.answer, 'handled')
+  assert.equal(handed.events.length, 1)
+  const event = handed.events[0]
+  assert.equal(event?.type, 'paste')
+  assert.equal(event?.bubbles, true, 'a bubbling paste is what a delegated handler listens for')
+  assert.equal(event?.cancelable, true)
+  // The payload the editor parses is `text/plain` of exactly what was asked for,
+  // and it lives on the event, not on the host's clipboard.
+  assert.equal(event?.clipboardData?.data.get('text/plain'), 'first\n\nsecond')
+  assert.deepEqual(handed.commands, [], 'the page took the paste and a command ran anyway')
+})
+
+test('a page that takes no paste still gets the text, inserted the plain way', () => {
+  const inserted = runPasteProbe('plain', { insert: true })
+  assert.equal(inserted.answer, 'inserted')
+  assert.deepEqual(inserted.commands, [{ command: 'insertText', text: 'plain' }])
+  // A document that refuses the editing command is reported as untouched, which
+  // is what tells the caller to insert with the protocol instead.
+  assert.equal(runPasteProbe('plain', { insert: false }).answer, 'untouched')
+})
+
+test('a paste with nothing focused answers nothing it handled', () => {
+  const unfocused = runPasteProbe('text', { focused: false })
+  assert.equal(unfocused.answer, 'no-focus')
+  assert.deepEqual(unfocused.events, [], 'a paste was dispatched with nothing to receive it')
+})
+
+test('a paste is dispatched on the editor inside a shadow root, not on its host', () => {
+  // A custom element's `<textarea>`/contenteditable is what the caret is in, and
+  // `document.activeElement` names the host — the boundary the whole `>>>` walk
+  // exists for. Dispatching on the host hands the event to an element with no
+  // edit handler and the text lands nowhere.
+  const events: FakeClipboardEvent[] = []
+  const field = {
+    ownerDocument: { execCommand: () => false },
+    dispatchEvent: (event: FakeClipboardEvent) => {
+      events.push(event)
+      event.preventDefault()
+      return false
+    },
+  }
+  const host = { tagName: 'SHREDDIT-COMPOSER', shadowRoot: { activeElement: field } }
+  const answer = runInPage(pasteProbe('two\n\nparagraphs'), { activeElement: host })
+  assert.equal(answer, 'handled')
+  assert.equal(events.length, 1, 'the host received the paste instead of the editor inside it')
+  assert.equal(events[0]?.clipboardData?.data.get('text/plain'), 'two\n\nparagraphs')
+})
+
+test('a paste in a same-origin frame reaches the field, and that document inserts it', () => {
+  // With the focus inside a frame, `document.activeElement` is the `<iframe>`;
+  // the editing command also belongs to the frame's own document, not the page's.
+  const events: FakeClipboardEvent[] = []
+  let insertedIn = ''
+  const field = {
+    ownerDocument: {
+      execCommand: () => {
+        insertedIn = 'frame'
+        return true
+      },
+    },
+    dispatchEvent: (event: FakeClipboardEvent) => {
+      events.push(event)
+      return true
+    },
+  }
+  const frame = { tagName: 'IFRAME', contentDocument: { activeElement: field } }
+  const answer = runInPage(pasteProbe('inside a frame'), {
+    activeElement: frame,
+    execCommand: () => {
+      insertedIn = 'page'
+      return false
+    },
+  })
+  assert.equal(answer, 'inserted')
+  assert.equal(events.length, 1, 'the paste was dispatched on the frame element')
+  assert.equal(insertedIn, 'frame', 'the page document ran the editing command instead of the frame\'s')
+})
+
+test('the contenteditable question follows the focus into an open shadow root', () => {
+  // The clear has two branches, and picking the wrong one is silent: the selected
+  // branch on a rich-text editor does nothing at all.
+  const field = { isContentEditable: true }
+  const host = { tagName: 'SHREDDIT-COMPOSER', shadowRoot: { activeElement: field } }
+  assert.equal(runInPage(contentEditableProbe(), { activeElement: host }), true)
+  // A closed shadow root cannot be entered, and the host is then the honest
+  // answer — this is what the old behaviour said about every editor.
+  const closed = { tagName: 'SHREDDIT-COMPOSER', isContentEditable: false, shadowRoot: null }
+  assert.equal(runInPage(contentEditableProbe(), { activeElement: closed }), false)
+})
+
+test('clearing selects the field inside a shadow root rather than its host', () => {
+  let selected = 0
+  const field = { select: () => { selected += 1 } }
+  // The host answers `select` too — selecting it is what the old expression did,
+  // and it selects nothing.
+  const host = {
+    tagName: 'SHREDDIT-COMPOSER',
+    select: () => { selected = -100 },
+    shadowRoot: { activeElement: field },
+  }
+  assert.equal(runInPage(selectFocusedProbe(), { activeElement: host }), true)
+  assert.equal(selected, 1, 'the host was selected instead of the field it renders')
+})
+
+// ---- The typing question, across shadow boundaries ----------------------
+//
+// The probe reads the composed tree: `shadowRoot.activeElement` to find what has
+// the focus, and `parentNode` / `getRootNode().host` to decide whether an element
+// sits inside another. These are that tree, down to the fields the probe reads.
+
+/**
+ * Build one element of the fake page the typing probe walks.
+ * @param tag - the tag name, lowercase like the DOM's own.
+ * @param options - the document it belongs to, its type, and where it hangs in
+ *   the composed tree.
+ * @returns the element.
+ */
+function focusElement(tag: string, options: {
+  document?: Record<string, unknown>
+  type?: string
+  parent?: Record<string, unknown> | null
+  root?: Record<string, unknown>
+} = {}): Record<string, unknown> {
+  return {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    type: options.type,
+    ownerDocument: options.document ?? null,
+    isContentEditable: false,
+    disabled: false,
+    readOnly: false,
+    parentNode: options.parent ?? null,
+    shadowRoot: null,
+    // An element at the top of the tree belongs to no shadow root: the answer is
+    // an object without a `host`, which is what ends the walk upward.
+    getRootNode: () => options.root ?? {},
+  }
+}
+
+/**
+ * An open shadow root, with the element inside it that has the focus.
+ * @param host - the element that renders it.
+ * @param activeElement - the element inside it the focus is in, if any.
+ * @returns the shadow root.
+ */
+function fakeShadowRoot(
+  host: Record<string, unknown>,
+  activeElement: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const root: Record<string, unknown> = { host, activeElement, parentNode: null }
+  root['getRootNode'] = () => root
+  return root
+}
+
+/**
+ * Run the typing probe against one element, the way `Runtime.callFunctionOn`
+ * calls it: the element is `this`.
+ * @param element - the element a ref names.
+ * @returns what the page answered.
+ */
+function runTypedProbe(element: Record<string, unknown>): unknown {
+  const probe = new Function(`return (${typedProbe()})`)() as unknown as (this: unknown) => unknown
+  return probe.call(element)
+}
+
+test('typing into a field inside an open shadow root is accepted', () => {
+  const document: Record<string, unknown> = {}
+  const host = focusElement('shreddit-composer', { document, parent: document, root: document })
+  const root = fakeShadowRoot(host, null)
+  const field = focusElement('textarea', { document, parent: root, root })
+  root['activeElement'] = field
+  host['shadowRoot'] = root
+  document['activeElement'] = host
+  // The document names the host and the caret is in the field behind it. The old
+  // question answered "the page did not focus it" and refused a field the page
+  // had focused exactly as asked.
+  assert.deepEqual(runTypedProbe(field), { accepts: true })
+})
+
+test('a shadow host is accepted when its own shadow field has the focus', () => {
+  const document: Record<string, unknown> = {}
+  const host = focusElement('faceplate-textarea-input', { document, parent: document, root: document })
+  const root = fakeShadowRoot(host, null)
+  const field = focusElement('textarea', { document, parent: root, root })
+  root['activeElement'] = field
+  host['shadowRoot'] = root
+  document['activeElement'] = host
+  // A wrapper with `delegatesFocus`, or a custom element around the control: the
+  // ref names the wrapper, and the control behind it is what takes the text.
+  // Inspecting the wrapper answers "it takes no typed text" for a usable editor.
+  assert.deepEqual(runTypedProbe(host), { accepts: true })
+})
+
+test('a field inside a shadow root is refused when the focus is somewhere else', () => {
+  const document: Record<string, unknown> = {}
+  const host = focusElement('shreddit-composer', { document, parent: document, root: document })
+  const root = fakeShadowRoot(host, null)
+  const field = focusElement('textarea', { document, parent: root, root })
+  root['activeElement'] = field
+  host['shadowRoot'] = root
+  const elsewhere = focusElement('input', { document, type: 'text', parent: document, root: document })
+  document['activeElement'] = elsewhere
+  // Descending must not become "anything inside anything is focused": the
+  // refusal is the fact the caller needs, not a silent write into a field the
+  // page never focused.
+  assert.deepEqual(runTypedProbe(field), { accepts: false, why: 'the page did not focus it' })
+})
+
+test('a plain field in the document is still accepted, so the walk changed nothing', () => {
+  const document: Record<string, unknown> = {}
+  const input = focusElement('input', { document, type: 'text', parent: document, root: document })
+  document['activeElement'] = input
+  assert.deepEqual(runTypedProbe(input), { accepts: true })
+})
+

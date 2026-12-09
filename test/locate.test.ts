@@ -16,7 +16,9 @@ import {
   locateInTree,
   locateMissError,
   locatorIsTreeShaped,
+  preferVisible,
   type Locator,
+  type Located,
 } from '../src/browser/locate.ts'
 import type { AxNode } from '../src/browser/aria.ts'
 
@@ -178,4 +180,34 @@ test('a locator is described the way the caller wrote it', () => {
   const nothing: Locator = {}
   assert.equal(describeLocator(nothing), 'the given locator')
   assert.equal(locatorIsTreeShaped(nothing), false)
+})
+
+test('an invisible duplicate of one control does not make it ambiguous', () => {
+  // A page can hold the same control twice — a `0x0` template copy beside the
+  // one on screen — and a caller naming it once is asking for the one it can
+  // press. The visible candidate is the answer; the hidden one is not a choice.
+  const [shown, hidden]: Located[] = [
+    { backendNodeId: 90, role: 'textarea' },
+    { backendNodeId: 91, role: 'textarea' },
+  ]
+  const visibility = new Map<Located, boolean | undefined>([[shown, true], [hidden, false]])
+  assert.deepEqual(preferVisible([shown, hidden], visibility), [shown])
+  // A question the page did not answer is not a "hidden" answer.
+  assert.deepEqual(
+    preferVisible([shown, hidden], new Map([[shown, true], [hidden, undefined]])),
+    [shown],
+  )
+})
+
+test('with nothing visible every candidate stays, so a hidden input still resolves', () => {
+  // The deliberate case: a hidden `<input type="file">` is how a page takes an
+  // upload, and it has no box by design. Dropping it would make that
+  // unreachable; the caller gets the candidates it asked for instead.
+  const first: Located = { backendNodeId: 92, role: 'input' }
+  const second: Located = { backendNodeId: 93, role: 'input' }
+  assert.deepEqual(
+    preferVisible([first, second], new Map([[first, false], [second, false]])),
+    [first, second],
+  )
+  assert.deepEqual(preferVisible([first], new Map()), [first])
 })

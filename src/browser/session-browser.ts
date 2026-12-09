@@ -60,6 +60,7 @@ import {
   locateInTree,
   locateMissError,
   locatorIsTreeShaped,
+  preferVisible,
   type Locator,
   type Located,
 } from './locate.ts'
@@ -575,6 +576,16 @@ export interface PageSnapshot extends AxSnapshot {
  * ambiguous one refuses rather than picks.
  */
 export type ElementTarget = string | Locator
+
+/**
+ * How `type` puts its text into the field.
+ *
+ * `'type'` inserts characters, which is what a plain input wants. `'paste'`
+ * offers the text to the page as a paste event, which is what a rich-text
+ * editor wants: those keep their own model of the document and only commit
+ * whole blocks they parsed themselves.
+ */
+export type TypingMode = 'type' | 'paste'
 
 /** One `DOM.describeNode` result, as far as this plugin reads it. */
 interface DomNode {
@@ -1161,6 +1172,15 @@ const MATCH_SLOT = '__dshMatches'
  * answered zero for `#shadow-host .box` and `iframe[name=iframe1] button`,
  * although both elements exist.
  *
+ * A selector with `>>>` in it is a path rather than one question: the first
+ * segment is matched the way any selector is, and each later segment is matched
+ * inside what the previous one found — its shadow tree and its light subtree
+ * alike. CSS has no way to say "inside the shadow tree of the thing before", so
+ * a descendant selector crossing a boundary (`shreddit-composer textarea`) asks
+ * `matches()` a question it answers "no" to; `shreddit-composer >>> textarea`
+ * says the two steps separately. Every segment is validated by the page, so a
+ * typo in the last one is still reported as a bad selector.
+ *
  * The matches are left in the page's slot and counted, rather than returned,
  * because a value that crosses the protocol boundary as a handle is what the
  * per-match node id needs.
@@ -1168,31 +1188,50 @@ const MATCH_SLOT = '__dshMatches'
  * @param slot - the page-side slot to leave the matches in.
  * @returns the expression to evaluate in the page.
  */
-function selectorProbe(selector: string, slot: string): string {
+export function selectorProbe(selector: string, slot: string): string {
   return `(() => {
     const selector = ${JSON.stringify(selector)}
-    document.createDocumentFragment().querySelector(selector)
+    const segments = selector.includes('>>>')
+      ? selector.split('>>>').map((part) => part.trim())
+      : [selector]
+    for (const segment of segments) {
+      if (segment === '') {
+        throw new SyntaxError('a ">>>" in a selector needs a selector on each side of it')
+      }
+      document.createDocumentFragment().querySelector(segment)
+    }
     const found = []
-    const walk = (parent) => {
+    const walk = (parent, segment, out) => {
       for (const element of parent.children) {
         try {
-          if (element.matches(selector)) found.push(element)
+          if (element.matches(segment)) out.push(element)
         } catch {
           // A node this cannot ask is not a match by that fact.
         }
-        if (element.shadowRoot !== null) walk(element.shadowRoot)
-        walk(element)
+        if (element.shadowRoot !== null) walk(element.shadowRoot, segment, out)
+        walk(element, segment, out)
       }
     }
-    const visit = (document, hops) => {
+    const visit = (document, hops, segment, out) => {
       if (hops > 8) return
-      walk(document)
+      walk(document, segment, out)
       for (const frame of document.querySelectorAll('iframe, frame')) {
         const inner = frame.contentDocument
-        if (inner !== null) visit(inner, hops + 1)
+        if (inner !== null) visit(inner, hops + 1, segment, out)
       }
     }
-    visit(globalThis.document, 0)
+    visit(globalThis.document, 0, segments[0], found)
+    for (let index = 1; index < segments.length; index += 1) {
+      const hosts = found.slice()
+      found.length = 0
+      for (const host of hosts) {
+        // Both halves of "inside this host": what the element draws for itself
+        // and what it renders as children. The shadow tree is the half a
+        // descendant selector cannot reach, which is the reason this exists.
+        visit(host, 0, segments[index], found)
+        if (host.shadowRoot !== null) visit(host.shadowRoot, 0, segments[index], found)
+      }
+    }
     globalThis.${slot} = found
     return found.length
   })()`
@@ -1386,22 +1425,85 @@ interface TypedAnswer {
 }
 
 /**
+ * The in-page helper that finds the element a person is actually typing into.
+ *
+ * `document.activeElement` stops at a boundary the editor sits behind: focus
+ * inside an open shadow root makes it answer the host (`shreddit-composer`,
+ * `bili-comments`, `faceplate-textarea-input`), and focus inside a frame makes
+ * it answer the `<iframe>`. A question about the focused control — can it hold
+ * text, is it a rich-text editor, what should a paste be dispatched on, what
+ * should be selected — is about the element the caret is in, so the walk
+ * descends through `shadowRoot.activeElement` and a same-origin
+ * `contentDocument.activeElement` until it stops finding something new. A closed
+ * shadow root cannot be entered, and its host is then the honest answer.
+ *
+ * Emitted as source because each probe is a string that runs in the page. The
+ * hop cap is the cycle guard, since a page can nest these arbitrarily.
+ */
+const DEEP_ACTIVE_JS = `const deepActive = (start) => {
+  if (start === null || start === undefined) return null
+  let element = start
+  for (let hop = 0; hop < 16; hop += 1) {
+    let inner = null
+    if (element.shadowRoot !== null && element.shadowRoot !== undefined) {
+      inner = element.shadowRoot.activeElement
+    } else if (String(element.tagName).toUpperCase() === 'IFRAME' || String(element.tagName).toUpperCase() === 'FRAME') {
+      const innerDocument = element.contentDocument
+      if (innerDocument !== null && innerDocument !== undefined) inner = innerDocument.activeElement
+    }
+    if (inner === null || inner === undefined || inner === element) break
+    element = inner
+  }
+  return element
+}`
+
+/**
  * The in-page question asked after a focus and before any text.
  *
  * `DOM.focus` succeeding is not the same as the characters landing in the
  * element: measured 2026-09-24 in real Chrome, `Input.insertText` into a
  * read-only input inserted nothing while the report still said the text had been
  * typed. Only the page knows whether the control it focused can hold text, so it
- * is asked — and asked about its own `activeElement`, because a focus that
+ * is asked — and asked about what really has the focus, because a focus that
  * landed somewhere else is the other way text goes missing.
+ *
+ * That focus is not what `document.activeElement` names once a shadow boundary is
+ * involved: the document answers the host, so a field inside an open shadow root
+ * would be refused as "the page did not focus it" (see `DEEP_ACTIVE_JS`), and a
+ * host whose own shadow tree received the focus — `delegatesFocus`, or a wrapper
+ * like `faceplate-textarea-input` around a `<textarea>` — would be inspected as
+ * the wrapper instead of the control. So the focus is resolved deeply, and
+ * "inside" is the composed tree rather than the light one: `parentNode` up to a
+ * shadow root, then its `host`.
  * @returns the function to call on the element a type is about to write into.
  */
-function typedProbe(): string {
+export function typedProbe(): string {
   return `function () {
+    ${DEEP_ACTIVE_JS}
+    /**
+     * Whether one node is the other, or sits inside it across shadow boundaries.
+     * @returns whether the composed tree puts \`inner\` at or under \`outer\`.
+     */
+    const composedContains = (outer, inner) => {
+      let current = inner
+      for (let hop = 0; current !== null && current !== undefined && hop < 64; hop += 1) {
+        if (current === outer) return true
+        const parent = current.parentNode
+        if (parent !== null && parent !== undefined) {
+          current = parent
+          continue
+        }
+        const root = typeof current.getRootNode === 'function' ? current.getRootNode() : null
+        current = root !== null && root !== undefined && root.host !== undefined ? root.host : null
+      }
+      return false
+    }
     const element = this.nodeType === 1 ? this : this.parentElement
     if (element === null) return { accepts: false, why: 'it is not an element' }
-    const active = element.ownerDocument.activeElement
-    const focused = active !== null && (active === element || element.contains(active))
+    // The page's own \`activeElement\` stops at the boundary too, so the walk
+    // descends from it rather than trusting what the document answered.
+    const active = deepActive(element.ownerDocument.activeElement)
+    const focused = active !== null && composedContains(element, active)
     // What would take the text is the control the page focused; when the focus
     // never landed, the element itself is all there is to ask, and its own state
     // is why the focus was refused — a disabled control rejects the focus before
@@ -1446,6 +1548,149 @@ function untypableError(target: { readonly role: string; readonly name: string }
     `dsh-browser: ${elementName(target)} would not take the text because ${why}; nothing was typed, `
     + 'so take a new snapshot and check the element',
   )
+}
+
+/** The page handled a paste event itself: its own editor put the text in. */
+const PASTE_HANDLED = 'handled'
+
+/** The page has no paste handler and the text was inserted the plain way. */
+const PASTE_INSERTED = 'inserted'
+
+/**
+ * The in-page question "here is a paste: does anything in this editor want it".
+ *
+ * A rich-text editor — Draft.js, Lexical, ProseMirror, and the contenteditable
+ * most of the web's comment boxes are built on — keeps its own model of the
+ * document and commits a whole block at a time; `Input.insertText` bypasses that
+ * model and appends the text to one block, which is how a paragraph of several
+ * lines arrives as a single unbroken one. What such an editor does listen to is
+ * `paste`: it reads the clipboard payload and runs its own parsing, so the
+ * paragraphs, the emoji, and the marks survive.
+ *
+ * The event carries its own `DataTransfer`, so the host's clipboard is never
+ * touched. It is dispatched on the element the focus is really in, which is not
+ * what `document.activeElement` answers when that element sits in a shadow root
+ * or a frame (see `DEEP_ACTIVE_JS`). A page that calls `preventDefault()` has
+ * taken the paste, and this stops there; a page that does not — a plain
+ * contenteditable, an `<input>`, a `<textarea>` — falls back to the editing
+ * command a real paste runs, in the focused element's own document, so
+ * `mode: 'paste'` still writes into an ordinary field, including one inside a
+ * same-origin frame.
+ * @param value - the text the caller asked to insert.
+ * @returns the expression to evaluate in the page.
+ */
+export function pasteProbe(value: string): string {
+  return `(() => {
+    const text = ${JSON.stringify(value)}
+    ${DEEP_ACTIVE_JS}
+    const element = deepActive(globalThis.document.activeElement)
+    if (element === null) return 'no-focus'
+    let clipboardData = null
+    try {
+      clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', text)
+    } catch {
+      // A page that cannot build one still gets the event, just without data.
+      clipboardData = null
+    }
+    let event = null
+    try {
+      event = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        ...clipboardData === null ? {} : { clipboardData },
+      })
+    } catch {
+      event = null
+    }
+    if (event !== null) {
+      element.dispatchEvent(event)
+      if (event.defaultPrevented) return ${JSON.stringify(PASTE_HANDLED)}
+    }
+    const owner = element.ownerDocument === null || element.ownerDocument === undefined
+      ? globalThis.document
+      : element.ownerDocument
+    const insert = (document) => {
+      try {
+        return document.execCommand('insertText', false, text)
+      } catch {
+        return false
+      }
+    }
+    if (insert(owner)) return ${JSON.stringify(PASTE_INSERTED)}
+    // A frame's document can refuse the command while the page's own document
+    // takes it; the fallback is only worth trying when they are two documents.
+    if (owner !== globalThis.document && insert(globalThis.document)) {
+      return ${JSON.stringify(PASTE_INSERTED)}
+    }
+    return 'untouched'
+  })()`
+}
+
+/**
+ * The in-page question "is this element actually on the page".
+ *
+ * Ambiguity is decided before an action runs, and a page can hold a duplicate of
+ * the control a person sees: a `0x0` node from a template or a `display: none`
+ * twin. Both facts are the page's — a box with no area, and the computed style —
+ * and both are read here rather than trusted from the accessibility tree, which
+ * keeps nodes that are not drawn.
+ * @returns the function to call on a candidate element.
+ */
+function visibilityProbe(): string {
+  return `function () {
+    const element = this.nodeType === 1 ? this : this.parentElement
+    if (element === null || typeof element.getBoundingClientRect !== 'function') return false
+    const box = element.getBoundingClientRect()
+    if (box.width === 0 || box.height === 0) return false
+    const view = element.ownerDocument.defaultView
+    if (view === null || typeof view.getComputedStyle !== 'function') return true
+    const style = view.getComputedStyle(element)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+    return true
+  }`
+}
+
+/**
+ * The in-page question "is the focused element a rich-text editor".
+ *
+ * `select()` is how an `<input>` or a `<textarea>` replaces its value, and on a
+ * `contenteditable` it does nothing at all: the editing host has no value to
+ * select. A clear there has to be the keyboard gesture a person would use, or
+ * the editor's own model keeps the old blocks and the next write lands beside
+ * them.
+ *
+ * The question is asked about the element the focus is really in, not the host
+ * `document.activeElement` names when the editor sits in a shadow root (see
+ * `DEEP_ACTIVE_JS`): a rich-text editor behind a boundary would otherwise be
+ * answered "no" and get the clear that does nothing.
+ * @returns the expression to evaluate in the page.
+ */
+export function contentEditableProbe(): string {
+  return `(() => {
+    ${DEEP_ACTIVE_JS}
+    const element = deepActive(globalThis.document.activeElement)
+    return element !== null && element.isContentEditable === true
+  })()`
+}
+
+/**
+ * The in-page question "replace what the focused field holds", for a field whose
+ * value can be selected.
+ *
+ * The element is the one the focus is really in, for the same reason the
+ * contenteditable question asks there: a control inside a shadow root or a frame
+ * is what the caller is typing into, and selecting the host selects nothing.
+ * @returns the expression to evaluate in the page.
+ */
+export function selectFocusedProbe(): string {
+  return `(() => {
+    ${DEEP_ACTIVE_JS}
+    const element = deepActive(globalThis.document.activeElement)
+    if (element === null) return false
+    element?.select?.()
+    return true
+  })()`
 }
 
 /** What a page answered about choosing options on a `<select>`. */
@@ -2544,6 +2789,12 @@ export class SessionBrowser implements SessionParticipant {
 
   /**
    * Open an address in the active page and report what the page became.
+   *
+   * Asking for an address is asking for a page to put it in: when this
+   * conversation has none — it joined a browser another conversation started, or
+   * it closed the last page of a shared one — one is opened and taken, which is
+   * what `browser_tabs({ action: 'open' })` does. Refusing here only reached the
+   * caller as "the browser is ready" beside a failure, which is a contradiction.
    * @param url - absolute address to load.
    * @param options - how to answer a dialog the navigation opens, such as the
    * `beforeunload` a page about to be left shows.
@@ -2551,14 +2802,36 @@ export class SessionBrowser implements SessionParticipant {
    */
   async navigate(url: string, options: { dialog?: DialogPolicy } = {}): Promise<ActionReport> {
     return await this.underPolicy(options.dialog, async () => {
-      await this.ensure()
-      const before = await this.stateOf()
-      const page = this.requirePage()
+      const page = await this.pageToActOn()
+      const before = await this.stateOf(page)
       this.invalidateViewport(page)
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 })
       this.publish()
       return await this.settle(before, {})
     })
+  }
+
+  /**
+   * The page a call acts on, opening one when this conversation has none.
+   *
+   * A running browser is not a page this conversation holds: on a shared process
+   * the pages belong to the conversations that opened them, and a browser whose
+   * last page this conversation closed has nothing left for it. Opening one here
+   * reuses the same path the pane's own tab does — `context.newPage()` under the
+   * action in flight, which is what attributes the page to this conversation
+   * (see `SharedBrowser.pageOwner`), then adoption, which names it, claims it,
+   * and publishes it to the tab list.
+   * @returns the page the call acts on.
+   * @throws {Error} when the browser is not running and cannot be started.
+   */
+  private async pageToActOn(): Promise<Page> {
+    await this.ensure()
+    if (this.page !== undefined) return this.page
+    const context = this.session?.context
+    if (context === undefined) throw new Error(this.unusable())
+    const page = await context.newPage()
+    await this.adopt(page)
+    return this.requirePage()
   }
 
   /** Reload the active page. */
@@ -3074,7 +3347,8 @@ export class SessionBrowser implements SessionParticipant {
    * resolve now, or `undefined` to leave the focus where it is.
    * @param value - the text to insert; empty inserts none.
    * @param options - whether to replace the current content, a key to press
-   * after, and how to answer a dialog either one opens.
+   * after, how the text goes in (`mode`), and how to answer a dialog either one
+   * opens.
    * @returns the element that was typed into, where the page ended up, and what changed.
    * @throws {Error} when the target names no element or several, or the page says
    * the text would not land in it.
@@ -3082,7 +3356,7 @@ export class SessionBrowser implements SessionParticipant {
   async type(
     target: ElementTarget | undefined,
     value: string,
-    options: { clear?: boolean; key?: string; dialog?: DialogPolicy } = {},
+    options: { clear?: boolean; key?: string; mode?: TypingMode; dialog?: DialogPolicy } = {},
   ): Promise<ActionReport> {
     return await this.underPolicy(options.dialog, async () => {
       await this.ensure()
@@ -3097,7 +3371,10 @@ export class SessionBrowser implements SessionParticipant {
         // Watching starts before the text does: a field that reacts by rewriting
         // itself — a filter redrawing its list — does it in the input event.
         const watch = await this.armSettle(cdp, started)
-        if (value !== '') await dispatchInput(cdp, { type: 'text', text: value })
+        if (value !== '') {
+          if (options.mode === 'paste') await this.pasteInto(cdp, value)
+          else await dispatchInput(cdp, { type: 'text', text: value })
+        }
         if (options.key !== undefined) await dispatchInput(cdp, { type: 'key', key: options.key })
         return watch
       }
@@ -3125,11 +3402,7 @@ export class SessionBrowser implements SessionParticipant {
             + 'nothing was typed, so take a new snapshot and check the element',
           )
         }
-        if (options.clear !== false) {
-          // Selection is the one part of this that is not a trusted event: what
-          // follows is the insertion, which is.
-          await this.evaluateIn(cdp, 'globalThis.document.activeElement?.select?.()').catch(() => {})
-        }
+        if (options.clear !== false) await this.clearFocused(cdp)
         return await write()
       })
       return await this.settle(before, {
@@ -3137,6 +3410,54 @@ export class SessionBrowser implements SessionParticipant {
         recovered,
       }, result)
     })
+  }
+
+  /**
+   * Replace what the focused element holds.
+   *
+   * An `<input>` and a `<textarea>` are cleared by selecting their value, which
+   * the insertion then replaces. A `contenteditable` has no value to select —
+   * `select()` there does nothing at all — so the clear is the keyboard gesture
+   * a person makes: select everything, then delete it. Both are trusted input,
+   * which is what makes a rich-text editor's own model of the document follow
+   * along; a `contenteditable` left with the old blocks would get the new text
+   * appended beside them.
+   *
+   * Both questions are asked about the element the focus is really in (see
+   * `DEEP_ACTIVE_JS`): a control inside an open shadow root has the host as its
+   * document's `activeElement`, and clearing the host does nothing.
+   * @param cdp - session attached to the active page.
+   */
+  private async clearFocused(cdp: CDPSession): Promise<void> {
+    const editable = await this.evaluateIn(cdp, contentEditableProbe()).catch(() => undefined)
+    if (editable !== true) {
+      // Selection is the one part of this that is not a trusted event: what
+      // follows is the insertion, which is.
+      await this.evaluateIn(cdp, selectFocusedProbe()).catch(() => {})
+      return
+    }
+    // The select-all chord follows the platform the browser runs on: on macOS it
+    // is Meta, everywhere else Control. A wrong one selects nothing, and the
+    // Backspace then deletes one character instead of the document.
+    await dispatchInput(cdp, { type: 'key', key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' })
+    await dispatchInput(cdp, { type: 'key', key: 'Backspace' })
+  }
+
+  /**
+   * Put text into the focused element as a paste, or the plain way when the page
+   * takes no pastes.
+   *
+   * The page is asked first (see `pasteProbe`): an editor that handles the event
+   * has already written the text, and one that does not is answered with an
+   * insert of the same characters, so a plain input is not a case `mode: 'paste'`
+   * cannot serve.
+   * @param cdp - session attached to the active page.
+   * @param value - the text to insert.
+   */
+  private async pasteInto(cdp: CDPSession, value: string): Promise<void> {
+    const answer = await this.evaluateIn(cdp, pasteProbe(value)).catch(() => undefined)
+    if (answer === PASTE_HANDLED || answer === PASTE_INSERTED) return
+    await dispatchInput(cdp, { type: 'text', text: value })
   }
 
   /**
@@ -3355,17 +3676,17 @@ export class SessionBrowser implements SessionParticipant {
    * The one element a target names, or a refusal naming the others.
    *
    * A ref is looked up in the registry the snapshot filled. A locator is asked
-   * of the page as it is now, and an answer of zero or several elements is an
-   * error rather than a guess: acting on the first of several would press an
-   * element the caller did not name, and reporting none would describe a page
-   * that is not empty as empty.
+   * of the page as it is now, and an answer of zero, several, or several of
+   * which only one is drawn is decided here: acting on the first of several
+   * would press an element the caller did not name, and reporting none would
+   * describe a page that is not empty as empty.
    * @param target - a ref from a snapshot, or a locator.
    * @returns the element to act on.
    * @throws {Error} when the ref is unknown, or the locator is not exactly one element.
    */
   private async resolveElement(target: ElementTarget): Promise<RefTarget> {
     if (typeof target === 'string') return this.nodeFor(target)
-    const candidates = await this.locate(target)
+    const candidates = await this.visibleCandidates(await this.locate(target))
     const only = candidates.length === 1 ? candidates[0] : undefined
     if (only !== undefined) return only
     throw candidates.length === 0
@@ -3375,6 +3696,32 @@ export class SessionBrowser implements SessionParticipant {
       // which, and a ref is the only handle an action can be aimed at.
       : locateAmbiguousError(target, candidates, candidate =>
         this.labels.labelFor(candidate.backendNodeId, candidate.role, candidate.name).label)
+  }
+
+  /**
+   * The candidates a locator found, minus the ones that are not drawn.
+   *
+   * A page that holds the same control twice — once from a template at `0x0`,
+   * once on screen — answers a locator with both, and refusing as ambiguous
+   * sends the caller to a snapshot to tell apart two things one of which cannot
+   * be pressed. Only a page that says `false` drops a candidate, and only while
+   * a visible one is left (see `preferVisible`), so a deliberately hidden
+   * `<input type="file">` still resolves to itself.
+   *
+   * One candidate is never asked about: a single answer is not ambiguous, and an
+   * invisible element is a legitimate thing to name.
+   * @param candidates - every candidate a locator answered with.
+   * @returns the candidates worth naming in a refusal or acting on.
+   */
+  private async visibleCandidates(candidates: readonly Located[]): Promise<Located[]> {
+    if (candidates.length < 2) return [...candidates]
+    const cdp = this.cdpSession()
+    const visibility = new Map<Located, boolean | undefined>()
+    for (const candidate of candidates) {
+      const said = await this.askElement(cdp, candidate, visibilityProbe())
+      visibility.set(candidate, said === true ? true : said === false ? false : undefined)
+    }
+    return preferVisible(candidates, visibility)
   }
 
   /**
@@ -3486,7 +3833,7 @@ export class SessionBrowser implements SessionParticipant {
    */
   private async healTarget(target: ElementTarget, stale: RefTarget): Promise<RefTarget | undefined> {
     if (typeof target === 'string') return await this.findAgain(target, stale)
-    const candidates = await this.locate(target).catch(() => [])
+    const candidates = await this.visibleCandidates(await this.locate(target).catch(() => []))
     // Only a single answer is safe to retry on: acting on the first of several
     // would land somewhere the caller did not name, which is the trade the
     // refusal in `resolveElement` already made.

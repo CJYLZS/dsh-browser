@@ -203,6 +203,31 @@ export function locateInTree(nodes: readonly AxNode[], locator: Locator): Locate
 }
 
 /**
+ * The candidates worth acting on when the page holds invisible ones too.
+ *
+ * A page can carry a hidden copy of a control beside the one a person sees: a
+ * `0x0` node from a template, a `display: none` twin, the same component
+ * rendered twice with one arm of the `if` left in the DOM. A caller naming that
+ * control once is asking for the one it could press, and reporting two matches
+ * would send it to a snapshot to tell apart two things one of which has no box.
+ *
+ * The filter only applies when it leaves something: with no visible candidate at
+ * all, every candidate stays. That is the deliberate case — a hidden
+ * `<input type="file">` is how a page takes an upload — and the ambiguity, or
+ * the single match, is then exactly what the caller asked for.
+ * @param candidates - every candidate a locator answered with.
+ * @param visibility - what the page said about each, `undefined` where it said nothing.
+ * @returns the visible candidates when there is at least one, otherwise all of them.
+ */
+export function preferVisible(
+  candidates: readonly Located[],
+  visibility: ReadonlyMap<Located, boolean | undefined>,
+): Located[] {
+  const visible = candidates.filter(candidate => visibility.get(candidate) === true)
+  return visible.length === 0 ? [...candidates] : visible
+}
+
+/**
  * The error a locator gets when the page has nothing that answers it.
  * @param locator - what the caller asked for.
  * @returns the error to throw.

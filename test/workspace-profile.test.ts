@@ -123,6 +123,28 @@ test('a conversation cannot name another conversation\'s page', async () => {
   assert.equal(a.status().tabs.some(tab => tab.targetId === pageOfA.targetId), true, 'another conversation closed a page it does not own')
 })
 
+test('a conversation with no page of its own navigates by opening one', async () => {
+  const { pool, launch } = poolWith()
+  const a = pool.get('session-a')
+  const b = pool.get('session-b')
+  await a.ensure()
+  await b.ensure()
+  // The page the browser came up on was taken by the conversation that asked
+  // first, so B has a browser and no page — the state a cold start in a shared
+  // workspace is in, and the one `browser_navigate` has to handle.
+  assert.equal(b.status().tabs.length, 0)
+  const report = await b.navigate('https://example.test/b')
+  assert.equal(report.url, 'https://example.test/b')
+  const tabsOfB = b.status().tabs
+  assert.equal(tabsOfB.length, 1, 'navigating did not leave a page behind')
+  assert.equal(tabsOfB[0]?.url, 'https://example.test/b')
+  assert.equal(tabsOfB[0]?.active, true)
+  // One browser, and A's page untouched: a page opened for B is B's alone.
+  assert.equal(launch.browsers.length, 1)
+  assert.equal(a.status().tabs.length, 1)
+  assert.notEqual(a.status().tabs[0]?.targetId, tabsOfB[0]?.targetId)
+})
+
 test('each conversation selects its own page without moving the other', async () => {
   const { pool } = poolWith()
   const a = pool.get('session-a')

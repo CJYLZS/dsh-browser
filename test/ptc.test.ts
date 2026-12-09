@@ -426,10 +426,15 @@ test('the arguments a tool needs are named in the SDK, not erased', async () => 
   const h = await ptcHarness()
   const navigate = h.definitions.find(definition => definition.name === 'browser_navigate')
   const click = h.definitions.find(definition => definition.name === 'browser_click')
-  assert.ok(navigate !== undefined && click !== undefined)
+  const type = h.definitions.find(definition => definition.name === 'browser_type')
+  assert.ok(navigate !== undefined && click !== undefined && type !== undefined)
   assert.match(jsonSchemaToTs(navigate.parameters, 1), /url: string/)
   // An enum keeps its literals, which is what tells a program which buttons exist.
   assert.match(jsonSchemaToTs(click.parameters, 1), /button\?: "left" \| "right" \| "middle"/)
+  // How the text goes in is a parameter on the same tool rather than a tool of
+  // its own, and its literals reach a program: an editor that needs a paste can
+  // ask for one from its own code.
+  assert.match(jsonSchemaToTs(type.parameters, 1), /mode\?: "type" \| "paste"/)
   // The output side carries the fields a program branches on.
   assert.match(jsonSchemaToTs(click.output.schema, 1), /changed: string\[\]/)
   assert.match(jsonSchemaToTs(click.output.schema, 1), /settled: boolean/)
