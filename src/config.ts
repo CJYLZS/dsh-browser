@@ -133,6 +133,16 @@ export interface BrowserConfig {
    * Edge window started the same way. This turns both off.
    */
   stealth: boolean
+  /**
+   * Whether a video the page autoplays is stopped before it starts.
+   *
+   * A page that starts playing by itself spends bandwidth and leaves a trail
+   * that looks nothing like a person reading it — measured 2026-12-09, a clip on
+   * a video site played for 76 s before anyone noticed. The launch flag makes
+   * playback wait for a real gesture; it silences nothing, because the sound of
+   * a page someone did press play on is theirs to hear.
+   */
+  blockAutoplay: boolean
   /** First address the browser opens. */
   startupUrl: string
   /** JPEG quality of mirrored frames, 1-100. */
@@ -205,6 +215,7 @@ export interface BrowserConfigVolatile {
   viewportWidth: Volatile<number>
   viewportHeight: Volatile<number>
   stealth: Volatile<boolean>
+  blockAutoplay: Volatile<boolean>
   quality: Volatile<number>
   snapshotAttributes: Volatile<string>
   snapshotIgnore: Volatile<string>
@@ -234,6 +245,7 @@ export function plainConfig(config: BrowserConfigInput): BrowserConfig {
     viewportWidth: config.viewportWidth.get(),
     viewportHeight: config.viewportHeight.get(),
     stealth: config.stealth.get(),
+    blockAutoplay: config.blockAutoplay.get(),
     quality: config.quality.get(),
     snapshotAttributes: config.snapshotAttributes.get(),
     snapshotIgnore: config.snapshotIgnore.get(),
@@ -268,6 +280,7 @@ export const Config = z.object({
   viewportWidth: z.natural().default(1440).volatile(),
   viewportHeight: z.natural().default(900).volatile(),
   stealth: z.boolean().default(true).volatile(),
+  blockAutoplay: z.boolean().default(true).volatile(),
   startupUrl: z.string().default('about:blank'),
   quality: z.natural().min(1).max(100).default(70).volatile(),
   maxWidth: z.natural().default(1600),

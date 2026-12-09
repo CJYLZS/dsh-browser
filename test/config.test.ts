@@ -26,6 +26,7 @@ test('an empty configuration resolves to the documented defaults', () => {
     viewportWidth: 1440,
     viewportHeight: 900,
     stealth: true,
+    blockAutoplay: true,
     startupUrl: 'about:blank',
     quality: 70,
     maxWidth: 1600,
@@ -121,8 +122,15 @@ test('the schema survives the settings shell\'s round trip', () => {
     .filter(([, field]) => field?.meta?.volatile === true)
     .map(([field]) => field)
   assert.deepEqual(volatile.sort(), [
-    'channel', 'debugPortMax', 'debugPortMin', 'executablePath', 'headless', 'profileMode', 'quality',
-    'snapshotAttributes', 'snapshotIgnore', 'stealth', 'userDataDir', 'viewportHeight', 'viewportWidth',
+    'blockAutoplay', 'channel', 'debugPortMax', 'debugPortMin', 'executablePath', 'headless', 'profileMode',
+    'quality', 'snapshotAttributes', 'snapshotIgnore', 'stealth', 'userDataDir', 'viewportHeight', 'viewportWidth',
   ])
+})
+
+test('video autoplay is blocked by default, and the schema can turn it off', () => {
+  // A page that starts a video by itself is unusual for a person reading it and
+  // expensive for the machine, so the safe default is "wait for a gesture".
+  assert.equal(resolve({}).blockAutoplay, true)
+  assert.equal(resolve({ blockAutoplay: false }).blockAutoplay, false)
 })
 

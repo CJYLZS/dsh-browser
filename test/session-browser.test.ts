@@ -13,8 +13,10 @@ import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
 import { BrowserPool } from '../src/browser/pool.ts'
 import {
   SessionBrowser,
+  actionReadback,
   contentEditableProbe,
   pasteProbe,
+  readbackProbe,
   selectFocusedProbe,
   selectorProbe,
   typedProbe,
@@ -1041,7 +1043,12 @@ test('a fixed wait is a wait with nothing to observe', async () => {
   const { browser, page } = await started()
   const report = await browser.wait({ timeMs: 20 }, { timeoutMs: 1_000, pollMs: 1 })
   assert.equal(report.matched, true)
-  assert.ok(report.waitedMs >= 20, `it waited ${String(report.waitedMs)} ms`)
+  // The timer was asked for 20 ms and the report is Date.now() arithmetic around
+  // it, which on Windows can come back a millisecond short; what this pins is
+  // that a fixed wait really waited rather than returning at once, so the floor
+  // sits below the timer instead of on it. (Measured 2026-12-09: an exact `>= 20`
+  // failed on roughly one run in three with `it waited 19 ms`.)
+  assert.ok(report.waitedMs >= 15, `it waited ${String(report.waitedMs)} ms`)
   assert.deepEqual(page.cdp.method('Accessibility.getFullAXTree'), [], 'a fixed wait asked the page a question')
 })
 
@@ -1156,6 +1163,76 @@ test('a click that lands on the element itself reports no obstruction', async ()
   await browser.snapshot()
   const report = await browser.click('e2')
   assert.equal(report.obstructed, undefined)
+})
+
+/**
+ * Answer a click that the page says something else would receive, with the
+ * element that would receive it left in the page slot the probe writes.
+ * @param page - the fake page to answer on.
+ * @param over - the obstruction the page names.
+ * @param options - whether the DOM agent can resolve the slot's handle.
+ */
+function answerObstruction(
+  page: FakePage,
+  over: { role: string; name: string },
+): void {
+  page.cdp.answers.set('Runtime.callFunctionOn', {
+    result: { value: { ...PRESS, mine: false, over } },
+  })
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression === 'globalThis.__dshIntercepted') {
+      return { result: { type: 'object', objectId: 'intercept-1' } }
+    }
+    return { result: { value: 'evaluated' } }
+  })
+  page.cdp.answers.set('DOM.describeNode', { node: { backendNodeId: 77 } })
+}
+
+test('a refused click names the element that would receive it, with its ref', async () => {
+  // The role and name say why the click was refused; the ref is what lets the
+  // caller act on the obstruction its next call — close the menu, dismiss the
+  // overlay — instead of taking a snapshot to find it again.
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerObstruction(page, { role: 'generic', name: 'Say something' })
+  await assert.rejects(
+    () => browser.click('e2'),
+    /received by generic "Say something" \[ref=e3\], not button "Send"/,
+  )
+  const read = page.cdp.method('Runtime.evaluate')
+    .find(call => String(call.params['expression']) === 'globalThis.__dshIntercepted')
+  assert.equal(read?.params['returnByValue'], false, 'the slot was read as a value instead of a handle')
+  assert.deepEqual(page.cdp.method('DOM.describeNode')[0]?.params, { objectId: 'intercept-1' })
+  // The slot is cleared once read, so the next action cannot act on it by accident.
+  assert.ok(
+    page.cdp.method('Runtime.evaluate').some(call => String(call.params['expression']) === 'globalThis.__dshIntercepted = null'),
+    'the page slot was left pointing at the obstruction',
+  )
+})
+
+test('a forced click through an obstruction reports what received it and its ref', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerObstruction(page, { role: 'generic', name: 'Say something' })
+  const report = await browser.click('e2', { force: true })
+  assert.deepEqual(report.obstructed, { role: 'generic', name: 'Say something', ref: 'e3' })
+  assert.equal(pointerCalls(page).length, 3)
+})
+
+test('an obstruction the DOM agent can no longer describe keeps its role and name', async () => {
+  // The page may have removed the overlay between the hit test and the describe
+  // call; a missing ref is the smaller loss, not a reason to fail the click.
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerObstruction(page, { role: 'generic', name: 'Say something' })
+  page.cdp.failWith('DOM.describeNode', 'No node with given id')
+  const message = await browser.click('e2').catch((error: Error) => error.message)
+  assert.match(String(message), /received by generic "Say something", not button "Send"/)
+  assert.equal(String(message).includes('[ref='), false, 'a ref was invented for a node the page could not describe')
 })
 
 test('a click on a point outside the viewport is refused, forced or not', async () => {
@@ -2984,5 +3061,164 @@ test('a plain field in the document is still accepted, so the walk changed nothi
   const input = focusElement('input', { document, type: 'text', parent: document, root: document })
   document['activeElement'] = input
   assert.deepEqual(runTypedProbe(input), { accepts: true })
+})
+
+// ---- Reading the field back after a write -------------------------------
+//
+// A controlled editor can take the input event and re-render the field from its
+// own model, so the call succeeds and the characters are gone. The readback is
+// the only evidence from this side, and it has to read where the caret is — the
+// same composed tree the typing question walks.
+
+/**
+ * Run the readback probe against a fake page.
+ * @param activeElement - what the document says has the focus.
+ * @returns what the probe answered, as `Runtime.evaluate` would deliver it.
+ */
+function runReadbackProbe(activeElement: Record<string, unknown> | null): unknown {
+  const run = new Function('globalThis', `return (${readbackProbe()})`) as unknown as
+    (globalThis: { document: { activeElement: unknown } }) => unknown
+  return run({ document: { activeElement } })
+}
+
+test('the readback reads an input\'s value, not the words around it', () => {
+  // An `<input>` has no text content of its own: `textContent` would answer the
+  // markup's whitespace while the field shows what was typed.
+  const field = { tagName: 'INPUT', value: 'a@b.c', innerText: 'ignored', textContent: 'ignored', shadowRoot: null }
+  assert.deepEqual(runReadbackProbe(field), { length: 5, sample: 'a@b.c' })
+})
+
+test('the readback reads a contenteditable\'s text, because it has no value', () => {
+  const field = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    innerText: 'first\nsecond',
+    textContent: 'first\nsecond',
+    shadowRoot: null,
+  }
+  assert.deepEqual(runReadbackProbe(field), { length: 12, sample: 'first\nsecond' })
+})
+
+test('the readback follows the focus into an open shadow root', () => {
+  // The host is what `document.activeElement` names; reading it reads an element
+  // with no value and no text, which would report every write as empty.
+  const field = { tagName: 'TEXTAREA', value: 'inside the boundary', shadowRoot: null }
+  const host = { tagName: 'SHREDDIT-COMPOSER', shadowRoot: { activeElement: field } }
+  assert.deepEqual(runReadbackProbe(host), { length: 19, sample: 'inside the boundary' })
+})
+
+test('the readback says nothing when nothing is focused', () => {
+  // A page that moved the focus away is not a field that came back empty: it is
+  // a question with no subject, and the report has no readback to make of it.
+  assert.equal(runReadbackProbe(null), null)
+})
+
+test('the readback keeps only a bounded sample of a long field', () => {
+  const field = { tagName: 'TEXTAREA', value: 'x'.repeat(5_000), shadowRoot: null }
+  const read = runReadbackProbe(field) as { length: number; sample: string }
+  assert.equal(read.length, 5_000)
+  assert.equal(read.sample.length, 4_096)
+})
+
+test('two reads of a field the write never reached are reported as unchanged', () => {
+  const before = { length: 3, sample: 'old' }
+  const after = { length: 3, sample: 'old' }
+  assert.deepEqual(actionReadback(before, after, 'new'), {
+    beforeLength: 3, afterLength: 3, empty: false, unchanged: true,
+  })
+})
+
+test('replacing a field with the same words is not reported as a failed write', () => {
+  // The caller asked for exactly what was already there; the field did change
+  // hands, in the sense that the write landed, and "unchanged" would send it to
+  // mode: "paste" for a write that worked.
+  const before = { length: 5, sample: 'hello' }
+  const after = { length: 5, sample: 'hello' }
+  assert.equal(actionReadback(before, after, 'hello')?.unchanged, false)
+})
+
+test('same-length different text is a change, not a dropped write', () => {
+  const before = { length: 3, sample: 'aaa' }
+  const after = { length: 3, sample: 'bbb' }
+  assert.equal(actionReadback(before, after, 'ccc')?.unchanged, false)
+})
+
+test('an empty field after the write is reported as empty, not unchanged', () => {
+  const read = actionReadback({ length: 4, sample: 'text' }, { length: 0, sample: '' }, 'text')
+  assert.deepEqual(read, { beforeLength: 4, afterLength: 0, empty: true, unchanged: false })
+})
+
+test('a readback the page would not give is reported as nothing at all', () => {
+  assert.equal(actionReadback(undefined, undefined, 'text'), undefined)
+  assert.equal(actionReadback({ length: 4, sample: 'text' }, null, 'text'), undefined)
+})
+
+/**
+ * Answer the readback's two reads in order: the field before the write and the
+ * field after the page settled.
+ * @param page - the fake page to answer on.
+ * @param before - what the first read returns.
+ * @param after - what the second read returns.
+ */
+function answerReadback(page: FakePage, before: unknown, after: unknown): void {
+  const reads: unknown[] = [before, after]
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('sample')) return { result: { value: reads.shift() ?? null } }
+    return { result: { value: 'evaluated' } }
+  })
+}
+
+test('typing reports what the field read back, so a dropped write is visible', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerReadback(page, { length: 0, sample: '' }, { length: 5, sample: 'hello' })
+  const report = await browser.type('e1', 'hello')
+  assert.deepEqual(report.readback, { beforeLength: 0, afterLength: 5, empty: false, unchanged: false })
+})
+
+test('a write the page dropped is reported as an empty readback', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerReadback(page, { length: 3, sample: 'old' }, { length: 0, sample: '' })
+  const report = await browser.type('e1', 'hello')
+  assert.deepEqual(report.readback, { beforeLength: 3, afterLength: 0, empty: true, unchanged: false })
+})
+
+test('a write that left the field untouched is reported with both counts', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerReadback(page, { length: 3, sample: 'old' }, { length: 3, sample: 'old' })
+  const report = await browser.type('e1', 'new')
+  assert.deepEqual(report.readback, { beforeLength: 3, afterLength: 3, empty: false, unchanged: true })
+})
+
+test('typing where the focus already is reads the field back too', async () => {
+  // Naming no element still writes where the caret is, so the same failure can
+  // happen; the readback belongs to the write rather than to the target form.
+  const { browser, page } = await started()
+  answerReadback(page, { length: 0, sample: '' }, { length: 2, sample: 'hi' })
+  const report = await browser.type(undefined, 'hi')
+  assert.deepEqual(report.readback, { beforeLength: 0, afterLength: 2, empty: false, unchanged: false })
+})
+
+test('a key press with no text asks the field nothing and reports no readback', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  const report = await browser.type(undefined, '', { key: 'Escape' })
+  assert.equal(report.readback, undefined)
+  const asked = page.cdp.method('Runtime.evaluate')
+    .filter(call => String(call.params['expression']).includes('sample'))
+  assert.deepEqual(asked, [], 'a bare key press asked the focused field what it holds')
+})
+
+test('a page that will not read the field back leaves the report as it was', async () => {
+  const { browser } = await started()
+  await browser.snapshot()
+  const report = await browser.type('e1', 'hello')
+  assert.equal(report.readback, undefined)
 })
 

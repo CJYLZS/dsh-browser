@@ -137,7 +137,7 @@ export interface SessionParticipant {
 /** The fields the running browser was launched from. */
 const LAUNCH_FIELDS = [
   'channel', 'executablePath', 'headless', 'userDataDir', 'profileMode',
-  'viewportWidth', 'viewportHeight', 'startupUrl', 'stealth',
+  'viewportWidth', 'viewportHeight', 'startupUrl', 'stealth', 'blockAutoplay',
 ] as const
 
 /**

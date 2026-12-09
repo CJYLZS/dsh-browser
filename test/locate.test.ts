@@ -211,3 +211,76 @@ test('with nothing visible every candidate stays, so a hidden input still resolv
   )
   assert.deepEqual(preferVisible([first], new Map()), [first])
 })
+
+/**
+ * A page whose only instruction for a field is its placeholder, beside one that
+ * states the same kind of instruction as a description.
+ */
+const PLACEHOLDER_TREE: AxNode[] = [
+  { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Thread' }, backendDOMNodeId: 1, childIds: ['2', '3'] },
+  {
+    nodeId: '2',
+    role: { value: 'textbox' },
+    name: { value: '' },
+    backendDOMNodeId: 100,
+    properties: [{ name: 'placeholder', value: { value: 'Join the conversation' } }],
+  },
+  {
+    nodeId: '3',
+    role: { value: 'textbox' },
+    name: { value: '' },
+    backendDOMNodeId: 101,
+    description: { value: 'Search this thread' },
+  },
+]
+
+test('text falls back to a field placeholder when no name says those words', () => {
+  // Measured 2026-12-09 on Reddit's comment capsule: the only words a caller can
+  // read on the control are its placeholder, and the tree reports no accessible
+  // name for it at all, so a `text:` locator used to find nothing.
+  assert.deepEqual(
+    locateInTree(PLACEHOLDER_TREE, { text: 'conversation' }).map(candidate => candidate.backendNodeId),
+    [100],
+  )
+})
+
+test('text falls back to the accessible description too', () => {
+  assert.deepEqual(
+    locateInTree(PLACEHOLDER_TREE, { text: 'search this' }).map(candidate => candidate.backendNodeId),
+    [101],
+  )
+})
+
+test('the placeholder fallback is a case-insensitive substring, like a name', () => {
+  assert.deepEqual(
+    locateInTree(PLACEHOLDER_TREE, { text: 'JOIN THE' }).map(candidate => candidate.backendNodeId),
+    [100],
+  )
+})
+
+test('a name match means the placeholder fallback never runs', () => {
+  // The compatibility rule: a page with both a label and a placeholder keeps
+  // answering with the label. Running the fallback beside the named pass would
+  // turn a question with one answer into an ambiguity the caller never created.
+  const tree: AxNode[] = [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Compose' }, backendDOMNodeId: 1, childIds: ['2', '3'] },
+    { nodeId: '2', role: { value: 'textbox' }, name: { value: 'Reply' }, backendDOMNodeId: 110 },
+    {
+      nodeId: '3',
+      role: { value: 'textbox' },
+      name: { value: 'Forward' },
+      backendDOMNodeId: 111,
+      properties: [{ name: 'placeholder', value: { value: 'Reply to everyone' } }],
+    },
+  ]
+  assert.deepEqual(
+    locateInTree(tree, { text: 'reply' }).map(candidate => candidate.backendNodeId),
+    [110],
+    'the placeholder turned a labelled answer into two candidates',
+  )
+})
+
+test('a placeholder that says nothing still leaves the locator a miss', () => {
+  assert.deepEqual(locateInTree(PLACEHOLDER_TREE, { text: 'not on this page' }), [])
+})
+

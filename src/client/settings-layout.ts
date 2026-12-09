@@ -4,9 +4,9 @@
  * The page is one form with two tiers. The first is what a browser needs to
  * start at all — which one, whether it gets a window, and where its profile
  * lives. The second is everything that already has a working default and only
- * gets touched when something is unusual: automation markers, the executable
- * path, the CDP port, the headless page size, the mirror quality, and what the
- * agent's snapshot prints. The second tier is folded away.
+ * gets touched when something is unusual: automation markers and video autoplay,
+ * the executable path, the CDP port, the headless page size, the mirror quality,
+ * and what the agent's snapshot prints. The second tier is folded away.
  *
  * The tables here are the single source of that shape: the component renders the
  * groups in the order declared, and TypeScript refuses to build a component that
@@ -28,6 +28,7 @@ export interface BrowserSettingsView {
   readonly executablePath: string
   readonly headless: boolean
   readonly stealth: boolean
+  readonly blockAutoplay: boolean
   readonly userDataDir: string
   readonly profileMode: 'temp' | 'session' | 'workspace'
   readonly debugPortMin: number
@@ -76,6 +77,7 @@ export const FIELD_PLACEMENTS: readonly FieldPlacement[] = [
   { field: 'profileMode', group: 'everyday' },
   { field: 'userDataDir', group: 'everyday' },
   { field: 'stealth', group: 'process' },
+  { field: 'blockAutoplay', group: 'process' },
   { field: 'executablePath', group: 'process' },
   { field: 'debugPortMin', group: 'process' },
   { field: 'debugPortMax', group: 'process' },
@@ -114,6 +116,7 @@ export const FIELD_COPY: Record<keyof BrowserSettingsView, FieldCopy> = {
   // The hint is therefore not a constant here — `profileDirHint()` answers it.
   userDataDir: { label: 'settingsProfileDir' },
   stealth: { label: 'settingsStealth', hint: 'settingsStealthNote' },
+  blockAutoplay: { label: 'settingsBlockAutoplay', hint: 'settingsBlockAutoplayNote' },
   executablePath: { label: 'settingsExecutable' },
   debugPortMin: { label: 'settingsDebugPortMin', hint: 'settingsDebugPortHint' },
   debugPortMax: { label: 'settingsDebugPortMax' },

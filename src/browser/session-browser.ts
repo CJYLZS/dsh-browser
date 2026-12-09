@@ -298,6 +298,14 @@ export interface ElementRef {
   readonly role: string
   /** The element's accessible name. */
   readonly name: string
+  /**
+   * The ref this page handed out for the element, when it has one.
+   *
+   * Reported for an element the caller did not name — what received a click
+   * instead of the target — so the next call can aim at it directly instead of
+   * taking a snapshot to find it.
+   */
+  readonly ref?: string
 }
 
 /**
@@ -491,6 +499,27 @@ export interface DomChange {
 }
 
 /**
+ * Whether the text a typing call sent landed in the field it named.
+ *
+ * A controlled editor — Lexical, Draft.js, a React input that owns its value —
+ * accepts the input event and then re-renders the field from its own model, so
+ * the characters can be dropped while the call succeeds. Reading the field back
+ * is the only evidence of that from this side, and only counts are reported:
+ * the field's own text can be a password, a private message, or a whole
+ * document, and a tool result is conversation history.
+ */
+export interface ActionReadback {
+  /** How many characters the field held before the write, 0 when it could not be read. */
+  readonly beforeLength: number
+  /** How many characters it held after the page settled. */
+  readonly afterLength: number
+  /** Whether the field read back with no text at all. */
+  readonly empty: boolean
+  /** Whether the field still holds exactly what it held before the write. */
+  readonly unchanged: boolean
+}
+
+/**
  * What an action did, as a tool result reports it.
  *
  * A tool that returned only its arguments left the model to guess what happened;
@@ -558,6 +587,16 @@ export interface ActionReport {
    * action there, and `settled` cannot be observed at all.
    */
   readonly staticDocument?: boolean
+  /**
+   * What the field held after a typing call, when the page could be read back.
+   *
+   * Absent means the text was empty, nothing was focused, the page would not
+   * answer, or the call was not a write — never that the write is known to have
+   * landed. `empty` and `unchanged` are the two shapes of "the characters did
+   * not reach the field", and both are reported with the advice that usually
+   * fixes them.
+   */
+  readonly readback?: ActionReadback
 }
 
 /** A snapshot plus where in the page it was taken. */
@@ -604,7 +643,7 @@ interface DomNode {
  */
 const LAUNCH_FIELDS = [
   'channel', 'executablePath', 'headless', 'userDataDir',
-  'viewportWidth', 'viewportHeight', 'startupUrl', 'stealth',
+  'viewportWidth', 'viewportHeight', 'startupUrl', 'stealth', 'blockAutoplay',
 ] as const
 
 /** Whether two configurations would start the same browser. */
@@ -1159,6 +1198,16 @@ function documentProbe(): string {
 const MATCH_SLOT = '__dshMatches'
 
 /**
+ * The page-side slot a press leaves the element that would intercept it in.
+ *
+ * A role and a name describe the obstruction; a handle to the element is what
+ * lets the host mint a ref the caller can act on. Every obstructed press writes
+ * this slot before answering, so it can never be read as a fact from an earlier
+ * action.
+ */
+const INTERCEPTED_SLOT = '__dshIntercepted'
+
+/**
  * The in-page question "what does this selector match, everywhere on the page".
  *
  * The DOM agent's own query selector is asked first, inside the probe, because
@@ -1347,6 +1396,11 @@ function pressProbe(): string {
     const mine = top !== null && (top === element || element.contains(top) || within(top))
     if (mine || top === null) return { ok: true, x, y, moved, inView, dis: disabled, mine, over: null }
     const name = top.getAttribute('aria-label') ?? top.textContent ?? ''
+    // The element that would take the press is left where the host can find it
+    // again: a role and a name are enough to describe it, but the next call
+    // needs a handle to act on it, and a ref is that handle. The slot is
+    // overwritten by every obstructed press, so a stale one is never read.
+    globalThis.${INTERCEPTED_SLOT} = top
     return {
       ok: true, x, y, moved, inView, dis: disabled, mine,
       over: {
@@ -1548,6 +1602,97 @@ function untypableError(target: { readonly role: string; readonly name: string }
     `dsh-browser: ${elementName(target)} would not take the text because ${why}; nothing was typed, `
     + 'so take a new snapshot and check the element',
   )
+}
+
+/** How much of a field's text one readback keeps, for comparing two reads. */
+const READBACK_SAMPLE = 4096
+
+/** What one read of the focused field said it holds. */
+export interface FieldReadback {
+  /** How many characters the field holds. */
+  readonly length: number
+  /** The first {@link READBACK_SAMPLE} characters, which is what two reads are compared by. */
+  readonly sample: string
+}
+
+/**
+ * The in-page question "what does the field the caret is in hold right now".
+ *
+ * A controlled editor accepts the input event and then re-renders the field
+ * from its own model, so the characters can be dropped while the call returns
+ * as a success — measured 2026-12-09 on real community sites, where the only
+ * way to notice was a screenshot. Reading the field back is the evidence, and
+ * it has to be read where the caret is: an editor behind an open shadow root or
+ * a same-origin frame is not what `document.activeElement` names (see
+ * `DEEP_ACTIVE_JS`), and reading the host would read nothing.
+ *
+ * A control with a value reports the value — an `<input>` or a `<textarea>` —
+ * and everything else reports the text a person sees. Only a length and a
+ * bounded sample leave the page: the field's own words can be a password, a
+ * private message, or a whole document, and a tool result is conversation
+ * history.
+ * @returns the expression to evaluate in the page; it answers `null` with nothing focused.
+ */
+export function readbackProbe(): string {
+  return `(() => {
+    ${DEEP_ACTIVE_JS}
+    const element = deepActive(globalThis.document.activeElement)
+    if (element === null) return null
+    const text = typeof element.value === 'string'
+      ? element.value
+      : element.innerText ?? element.textContent ?? ''
+    return { length: text.length, sample: text.slice(0, ${READBACK_SAMPLE}) }
+  })()`
+}
+
+/**
+ * Read what a page answered about the field it holds.
+ * @param value - the value `Runtime.evaluate` returned.
+ * @returns the read, `null` for "nothing is focused", or `undefined` when the
+ * page said nothing this code can use.
+ */
+function readReadback(value: unknown): FieldReadback | null | undefined {
+  if (value === null) return null
+  if (typeof value !== 'object') return undefined
+  const said = value as Record<string, unknown>
+  const length = said['length']
+  const sample = said['sample']
+  if (typeof length !== 'number' || !Number.isFinite(length)) return undefined
+  if (typeof sample !== 'string') return undefined
+  return { length: Math.max(0, Math.floor(length)), sample }
+}
+
+/**
+ * Compare two reads of a field with the text a call sent, for the report.
+ *
+ * `empty` is the shape a controlled editor fails in; `unchanged` is the shape a
+ * read-only simulation or a dropped event fails in. Both are stated with the
+ * counts instead of the text, and two clauses keep `unchanged` honest: a
+ * replace that wrote exactly the same words back is not a failed write (hence
+ * the comparison with the text that was sent), and a field that already held
+ * the same length of different text is a real change.
+ * @param before - what the field held before the write, when it could be read.
+ * @param after - what it held after the page settled.
+ * @param value - the text the call sent.
+ * @returns the report's readback, or `undefined` when the page would not say.
+ */
+export function actionReadback(
+  before: FieldReadback | null | undefined,
+  after: FieldReadback | null | undefined,
+  value: string,
+): ActionReadback | undefined {
+  if (after === null || after === undefined) return undefined
+  const prior = before ?? undefined
+  const empty = after.length === 0
+  return {
+    beforeLength: prior === undefined ? 0 : prior.length,
+    afterLength: after.length,
+    empty,
+    unchanged: !empty && prior !== undefined
+      && after.length === prior.length
+      && after.sample === prior.sample
+      && after.sample !== value.slice(0, READBACK_SAMPLE),
+  }
 }
 
 /** The page handled a paste event itself: its own editor put the text in. */
@@ -3284,9 +3429,11 @@ export class SessionBrowser implements SessionParticipant {
           )
         }
         if (point.over !== undefined && options.force !== true) {
+          const handle = point.over.ref === undefined ? '' : ` [ref=${point.over.ref}]`
           throw new Error(
-            `dsh-browser: the click would be received by ${elementName(point.over)}, not ${elementName(found)}; `
-            + 'pass force: true to click anyway, or take a new snapshot of what is over it',
+            `dsh-browser: the click would be received by ${elementName(point.over)}${handle}, not `
+            + `${elementName(found)}; pass force: true to click anyway, or take a new snapshot of what `
+            + 'is over it',
           )
         }
         // Armed after the point is known and before the events are dispatched:
@@ -3363,6 +3510,16 @@ export class SessionBrowser implements SessionParticipant {
       const started = this.page
       const before = await this.stateOf(started)
       const cdp = this.cdpSession()
+      // The field is read before the old value is replaced and again once the
+      // page settles: a controlled editor can take the input and re-render the
+      // field from its own model, so only the two reads together tell a write
+      // that landed from one the page dropped. Held across both paths because a
+      // call that names no element still writes where the caret is.
+      let heldBefore: FieldReadback | null | undefined
+      /** The readback this call reports, read immediately after the page settled. */
+      const readbackOf = async (): Promise<ActionReadback | undefined> => value === ''
+        ? undefined
+        : actionReadback(heldBefore, await this.readField(cdp), value)
       /**
        * Write the text and press the key, watching the page from before either.
        * @returns where to read what the page did about it.
@@ -3379,12 +3536,16 @@ export class SessionBrowser implements SessionParticipant {
         return watch
       }
       if (target === undefined) {
+        // Nothing is replaced on this path, so "before the write" is here.
+        if (value !== '') heldBefore = await this.readField(cdp)
         const report = await this.settle(before, {}, await write())
+        const readback = await readbackOf()
         // A call that names no element is the one whose whole effect can be
         // "the focus moved": the caller cannot see where a bare Shift+Tab
         // sent it, and the next Enter lands wherever that was.
         const focused = await this.readFocus()
-        return focused === undefined ? report : { ...report, focused }
+        const withFocus = focused === undefined ? report : { ...report, focused }
+        return readback === undefined ? withFocus : { ...withFocus, readback }
       }
       const { target: resolved, recovered, result } = await this.actOn(target, async (found) => {
         await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: found.backendNodeId }).catch(() => {})
@@ -3402,13 +3563,16 @@ export class SessionBrowser implements SessionParticipant {
             + 'nothing was typed, so take a new snapshot and check the element',
           )
         }
+        if (value !== '') heldBefore = await this.readField(cdp)
         if (options.clear !== false) await this.clearFocused(cdp)
         return await write()
       })
-      return await this.settle(before, {
+      const report = await this.settle(before, {
         element: { role: resolved.role, name: resolved.name },
         recovered,
       }, result)
+      const readback = await readbackOf()
+      return readback === undefined ? report : { ...report, readback }
     })
   }
 
@@ -4232,7 +4396,7 @@ export class SessionBrowser implements SessionParticipant {
         const said = readPress(answer?.result?.value)
         if (said === 'boxless') throw boxlessError(target)
         if (said === undefined) break
-        if (!said.moved || attempt === 1) return said
+        if (!said.moved || attempt === 1) return await this.withInterceptedRef(cdp, said)
       }
     }
     // The page would not describe the point at all — a node it has already
@@ -4247,6 +4411,45 @@ export class SessionBrowser implements SessionParticipant {
     // verdict on the element being disabled is missing too: a press at the box
     // is the fallback, and it is not turned into a refusal on a guess.
     return { x: centre.x, y: centre.y, moved: false, outside: false, disabled: false }
+  }
+
+  /**
+   * Name the element that would intercept a press, with a ref the caller can use.
+   *
+   * The probe leaves that element in a page slot (see `pressProbe`); reading it
+   * back as a handle is what turns "a generic named View all solutions" into
+   * something the next call can aim at. Nothing here fails a click: the role and
+   * name are already the useful part of the answer, so a page that will not
+   * produce the handle — a node already gone, a document this plugin cannot run
+   * in, a probe that ran inside a frame — leaves the description exactly as it
+   * came.
+   * @param cdp - session attached to the active page.
+   * @param said - what the page answered about the press.
+   * @returns the same answer, with `over.ref` filled when the element could be named.
+   */
+  private async withInterceptedRef(cdp: CDPSession, said: PressPoint): Promise<PressPoint> {
+    const over = said.over
+    if (over === undefined) return said
+    const handled = await cdp.send('Runtime.evaluate', {
+      expression: `globalThis.${INTERCEPTED_SLOT}`,
+      returnByValue: false,
+      silent: true,
+    }).catch(() => undefined) as { result?: { objectId?: string } } | undefined
+    const objectId = handled?.result?.objectId
+    // Cleared either way, so a later action can never read a handle this one left.
+    await cdp.send('Runtime.evaluate', {
+      expression: `globalThis.${INTERCEPTED_SLOT} = null`,
+      returnByValue: true,
+    }).catch(() => {})
+    if (objectId === undefined) return said
+    const described = await cdp.send('DOM.describeNode', { objectId })
+      .catch(() => undefined) as { node?: DomNode } | undefined
+    const backendNodeId = described?.node?.backendNodeId
+    if (backendNodeId === undefined) return said
+    return {
+      ...said,
+      over: { ...over, ref: this.labels.labelFor(backendNodeId, over.role, over.name).label },
+    }
   }
 
   /**
@@ -4279,6 +4482,21 @@ export class SessionBrowser implements SessionParticipant {
       throw untypableError(target, said.why ?? 'the page would not take it')
     }
     return said
+  }
+
+  /**
+   * Read what the focused field holds, for the readback a typing call reports.
+   *
+   * A page that will not answer is not a failure of the typing call: the
+   * question is evidence, so asking it and getting nothing leaves the report as
+   * it was, which is why every failure here is swallowed into `undefined`.
+   * @param cdp - session attached to the active page.
+   * @returns the read, `null` when nothing is focused, or `undefined` when the
+   * page would not say.
+   */
+  private async readField(cdp: CDPSession): Promise<FieldReadback | null | undefined> {
+    const answer = await this.evaluateIn(cdp, readbackProbe()).catch(() => undefined)
+    return readReadback(answer)
   }
 
   /**

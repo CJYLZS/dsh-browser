@@ -431,6 +431,35 @@ function changesSaid(report: {
 }
 
 /**
+ * What a typing call's readback says about the field, when it needs saying.
+ *
+ * A write that landed needs no line: the report is already long, and noise on
+ * every successful field makes the two cases that matter invisible. The two
+ * failures read differently because the caller's next move differs — an empty
+ * field is the controlled-editor case, while a field that still holds exactly
+ * what it held is the write-never-reached-it case — and both name the two things
+ * that usually fix it.
+ * @param report - what the action reported about the page.
+ * @returns the warning line with its newline, or nothing when the write landed.
+ */
+function readbackSaid(report: ActionReport): string {
+  const said = report.readback
+  if (said === undefined) return ''
+  if (said.empty) {
+    return '\nThe field read back empty (0 chars) after typing, which often happens on a controlled '
+      + 'or rich-text editor that drops the characters: try mode: "paste", or switch the page to '
+      + 'Markdown mode if it offers one.'
+  }
+  if (said.unchanged) {
+    return `\nThe field content did not change after typing (${String(said.beforeLength)} → `
+      + `${String(said.afterLength)} chars), which often happens on a controlled or rich-text editor `
+      + 'that drops the characters: try mode: "paste", or switch the page to Markdown mode if it '
+      + 'offers one.'
+  }
+  return ''
+}
+
+/**
  * One action result as text: what was acted on, where the page is, what changed.
  * @param subject - the verb and element, e.g. `Clicked button "Send"`.
  * @param report - what the action reported.
@@ -453,7 +482,7 @@ export function actionText(
     : `\nThe click was received by ${describeElement(report.obstructed)}, which is over the element the ref named.`
   const asked = dialogsText(report.dialogs ?? [])
   const dialogs = asked === '' ? '' : `\n${asked}`
-  return `${subject}.\nPage: ${report.url}${title}\n${changedText(report)}${changesSaid(report)}${covered}${recovered}${dialogs}\n\n${tabsText(tabs)}`
+  return `${subject}.\nPage: ${report.url}${title}\n${changedText(report)}${changesSaid(report)}${readbackSaid(report)}${covered}${recovered}${dialogs}\n\n${tabsText(tabs)}`
 }
 
 /**
@@ -700,6 +729,26 @@ const ELEMENT_SCHEMA = {
   properties: {
     role: { type: 'string', required: true },
     name: { type: 'string', required: true },
+    // Present on an element the caller did not name — what received a press
+    // instead of the target — so the next call can aim at it by ref.
+    ref: { type: 'string' },
+  },
+} as const
+
+/**
+ * The reported shape of what one typing call read back from the field.
+ *
+ * Counts and flags only: the field's own text can be a password, a private
+ * message, or a whole document, and this is conversation history.
+ */
+const READBACK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    beforeLength: { type: 'integer', required: true },
+    afterLength: { type: 'integer', required: true },
+    empty: { type: 'boolean', required: true },
+    unchanged: { type: 'boolean', required: true },
   },
 } as const
 
@@ -1363,7 +1412,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'browser_type',
-    description: 'Type text into an element, replacing what the field holds, press a key, or both. Name the element with a ref from browser_snapshot, or — when the page re-rendered and the ref is refused, or two controls share a name — with role+name, text, or a CSS selector, which are resolved when the call runs. The characters to insert are value; text names an element. A key may be a chord such as "Control+A" or "Shift+Tab". With no element, value and key go to whatever the page has focused and nothing is replaced — that is how Escape closes a menu the page opened. An element the page says cannot take text — read-only, disabled, or not a text control — is refused instead of reported as typed into. Reports whether the page changed and the first few changes it made.',
+    description: 'Type text into an element, replacing what the field holds, press a key, or both. Name the element with a ref from browser_snapshot, or — when the page re-rendered and the ref is refused, or two controls share a name — with role+name, text, or a CSS selector, which are resolved when the call runs. The characters to insert are value; text names an element. A key may be a chord such as "Control+A" or "Shift+Tab". With no element, value and key go to whatever the page has focused and nothing is replaced — that is how Escape closes a menu the page opened. An element the page says cannot take text — read-only, disabled, or not a text control — is refused instead of reported as typed into. Reports whether the page changed and the first few changes it made; when value is given, it also reads the field back and says whether it came back empty or unchanged, which is how a controlled or rich-text editor that silently dropped the text shows up without a second call.',
     parameters: {
       ...TARGET_PARAMETERS,
       ...TARGET_ID_PARAMETER,
@@ -1383,6 +1432,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
           key: { type: 'string' },
           ...ACTION_PROPERTIES,
           focused: ELEMENT_SCHEMA,
+          readback: READBACK_SCHEMA,
           tabs: TABS_SCHEMA,
         },
       },
@@ -1770,7 +1820,10 @@ function typedSubject(
  */
 function describeElement(element: ActionReport['element']): string {
   if (element === undefined) return 'the element'
-  return element.name === '' ? element.role : `${element.role} ${JSON.stringify(element.name)}`
+  const named = element.name === '' ? element.role : `${element.role} ${JSON.stringify(element.name)}`
+  // A ref is how the next call aims at the element without a snapshot, so an
+  // obstruction that has one says it here.
+  return element.ref === undefined ? named : `${named} [ref=${element.ref}]`
 }
 
 /**

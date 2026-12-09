@@ -65,7 +65,7 @@ test('only the fields a browser needs to work are outside the fold', () => {
     ['headless', 'channel', 'profileMode', 'userDataDir'],
   )
   const folded = foldedPlacements().map(placement => placement.field).sort()
-  assert.deepEqual(folded, ['debugPortMax', 'debugPortMin', 'executablePath', 'quality', 'snapshotAttributes', 'snapshotIgnore', 'stealth', 'viewportHeight', 'viewportWidth'])
+  assert.deepEqual(folded, ['blockAutoplay', 'debugPortMax', 'debugPortMin', 'executablePath', 'quality', 'snapshotAttributes', 'snapshotIgnore', 'stealth', 'viewportHeight', 'viewportWidth'])
 })
 
 test('every placed field is reachable from a block the page renders', () => {
@@ -83,11 +83,23 @@ test('every folded block has a heading and is not empty', () => {
 
 test('placementsIn returns one block in table order', () => {
   const process = placementsIn('process')
-  assert.deepEqual(process.map(placement => placement.field), ['stealth', 'executablePath', 'debugPortMin', 'debugPortMax'])
+  assert.deepEqual(process.map(placement => placement.field), ['stealth', 'blockAutoplay', 'executablePath', 'debugPortMin', 'debugPortMax'])
   assert.deepEqual(
     placementsIn('everyday').map(placement => placement.field),
     ['headless', 'channel', 'profileMode', 'userDataDir'],
   )
+})
+
+test('the autoplay switch sits beside the automation markers, under the process block', () => {
+  // Both are launch flags a deployment may need to change for a site, and both
+  // restart the running browser, so they belong together in the fold rather
+  // than on the everyday tier.
+  const placements = placementsIn('process').map(placement => placement.field)
+  assert.equal(placements.indexOf('blockAutoplay'), placements.indexOf('stealth') + 1)
+  assert.deepEqual(FIELD_COPY.blockAutoplay, {
+    label: 'settingsBlockAutoplay',
+    hint: 'settingsBlockAutoplayNote',
+  })
 })
 
 test('every labelled row has copy in both shipped languages', () => {

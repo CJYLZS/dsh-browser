@@ -79,17 +79,16 @@ async function waitForDebugPort(port: number, timeoutMs: number): Promise<string
 }
 
 /**
- * Launch the persistent browser and wait for its CDP listener.
- * @param config - resolved plugin configuration, with the port to listen on.
- * @param userDataDir - profile directory to open (temporary or configured).
- * @param timeoutMs - budget for the browser to start and for its listener to answer.
- * @returns the running session.
+ * The browser arguments one launch is started with.
+ *
+ * Extracted from {@link launchBrowser} so the decision "which flags does this
+ * configuration produce" is answerable without starting a browser: the settings
+ * page claims a toggle restarts the browser onto the new value, and only the
+ * argument list proves the value reached the process.
+ * @param config - resolved configuration, including the port this launch gets.
+ * @returns the arguments, this plugin's own first and the caller's after the port.
  */
-export async function launchBrowser(
-  config: LaunchConfig,
-  userDataDir: string,
-  timeoutMs = 20_000,
-): Promise<BrowserSession> {
+export function launchArgs(config: LaunchConfig): string[] {
   const args = [
     `--remote-debugging-port=${config.debugPort}`,
     '--no-first-run',
@@ -102,6 +101,14 @@ export async function launchBrowser(
     // the browser reports it — so it is applied over CDP in the manager.
     args.push('--disable-blink-features=AutomationControlled')
   }
+  if (config.blockAutoplay) {
+    // A page that starts a video by itself spends bandwidth and leaves a trail
+    // unlike a person reading it (measured 2026-12-09: a clip played for 76 s
+    // before anyone noticed). This makes playback wait for a real gesture; it
+    // deliberately does not mute anything, because that would also silence the
+    // page a person did press play on.
+    args.push('--autoplay-policy=document-user-gesture-required')
+  }
   if (!config.headless) {
     // Measured in M1: Playwright already passes the backgrounding switches, so
     // this is not what keeps a covered window painting. It stays as the
@@ -109,6 +116,22 @@ export async function launchBrowser(
     // watches is routinely behind another one.
     args.push('--disable-features=CalculateNativeWinOcclusion')
   }
+  return args
+}
+
+/**
+ * Launch the persistent browser and wait for its CDP listener.
+ * @param config - resolved plugin configuration, with the port to listen on.
+ * @param userDataDir - profile directory to open (temporary or configured).
+ * @param timeoutMs - budget for the browser to start and for its listener to answer.
+ * @returns the running session.
+ */
+export async function launchBrowser(
+  config: LaunchConfig,
+  userDataDir: string,
+  timeoutMs = 20_000,
+): Promise<BrowserSession> {
+  const args = launchArgs(config)
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: config.headless,
     // Playwright's own budget here is 180 s, which is three minutes of a tool

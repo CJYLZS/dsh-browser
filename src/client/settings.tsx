@@ -354,6 +354,17 @@ export function BrowserSettingsSection(
             <option value="off">{t('settingsStealthOff')}</option>
           </select>
         )
+      case 'blockAutoplay':
+        return (
+          <select
+            style={styles.select}
+            value={value.blockAutoplay ? 'on' : 'off'}
+            onChange={(event) => { write('blockAutoplay', event.target.value === 'on') }}
+          >
+            <option value="on">{t('settingsBlockAutoplayOn')}</option>
+            <option value="off">{t('settingsBlockAutoplayOff')}</option>
+          </select>
+        )
       case 'executablePath':
         return (
           <input

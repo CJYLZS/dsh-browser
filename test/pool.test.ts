@@ -158,6 +158,18 @@ test('a launch field change restarts the browser it applies to', async () => {
   assert.equal(launch.browsers[1]?.config.headless, false)
 })
 
+test('turning autoplay blocking off restarts the browser onto the new flag', async () => {
+  // The switch is a launch flag, so saving it has to replace the process; a
+  // browser still running without the flag would make the settings page lie.
+  const { pool, launch } = poolWith({ blockAutoplay: true })
+  await pool.get('session-a').ensure()
+  await pool.reconfigure(plainConfig(Config({ blockAutoplay: false })))
+  assert.equal(launch.browsers[0]?.closed, true)
+  await pool.get('session-a').ensure()
+  assert.equal(launch.browsers.length, 2)
+  assert.equal(launch.browsers[1]?.config.blockAutoplay, false)
+})
+
 test('a port window change leaves the running browser alone and applies to the next one', async () => {
   const { pool, launch } = poolWith({ debugPortMin: 9400, debugPortMax: 9405 })
   await pool.get('session-a').ensure()

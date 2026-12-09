@@ -153,6 +153,37 @@ function matches(node: AxNode, locator: Locator): boolean {
   return locator.role !== undefined
 }
 
+/** Read one accessibility value, which the protocol types as `unknown`. */
+function textOf(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return ''
+}
+
+/**
+ * The words a node offers a `text:` locator when its name says nothing.
+ *
+ * A form field's only visible instruction is often its placeholder, and the
+ * accessibility tree reports that as a property rather than as the name: a
+ * comment box whose capsule says "Join the conversation" has no accessible name
+ * at all, so a caller that can read it in a snapshot could not name it to an
+ * action. The accessible description is collected with it because a page states
+ * the same kind of instruction there when it has no placeholder.
+ * @param node - the node to read.
+ * @returns the placeholder and description it reports, each when non-empty.
+ */
+function fallbackTextOf(node: AxNode): string[] {
+  const said: string[] = []
+  for (const property of node.properties ?? []) {
+    if (property.name !== 'placeholder') continue
+    const value = textOf(property.value?.value)
+    if (value !== '') said.push(value)
+  }
+  const description = textOf(node.description?.value)
+  if (description !== '') said.push(description)
+  return said
+}
+
 /**
  * Every element in an accessibility tree a locator could mean.
  *
@@ -169,6 +200,12 @@ function matches(node: AxNode, locator: Locator): boolean {
  * an element that computes no name of its own is the *only* thing that says the
  * words, which is why it cannot simply be dropped: that is the shape of a plain
  * `<div>Loading…</div>`, which is how most pages state what they are doing.
+ *
+ * A `text:` locator that names nothing falls back to the placeholder and the
+ * accessible description, which is where a page puts a field's instruction. The
+ * fallback runs only on zero named matches, so a page that has both — a label
+ * and a placeholder saying different things — keeps the named answer instead of
+ * turning a question with one answer into an ambiguity.
  * @param nodes - the flat node list CDP returned.
  * @param locator - what the caller asked for.
  * @returns the candidates, in the order the tree listed them.
@@ -180,6 +217,14 @@ export function locateInTree(nodes: readonly AxNode[], locator: Locator): Locate
   for (const node of nodes) {
     if (refTargetOf(node) === undefined || !matches(node, locator)) continue
     matched.push(node)
+  }
+  if (matched.length === 0 && locator.text !== undefined) {
+    const needle = locator.text.toLowerCase()
+    for (const node of nodes) {
+      if (refTargetOf(node) === undefined) continue
+      if (!fallbackTextOf(node).some(text => text.toLowerCase().includes(needle))) continue
+      matched.push(node)
+    }
   }
   const answered = new Set(matched)
   /** Whether an ancestor of this run already answers the locator. */

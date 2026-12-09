@@ -123,6 +123,49 @@ test('a result says when something else received the click', () => {
   )
 })
 
+test('an obstruction that has a ref names it, so the next call can aim at it', () => {
+  // The refusal already says a click is blocked; the ref turns that from a fact
+  // the caller has to hunt down into the element its next call acts on.
+  const text = actionText('Clicked button "Post"', report({
+    element: { role: 'button', name: 'Post' },
+    obstructed: { role: 'generic', name: 'Say something', ref: 'e7' },
+  }), TABS)
+  assert.match(text, /received by generic "Say something" \[ref=e7\]/)
+})
+
+test('a write that came back empty warns that a controlled editor may have dropped it', () => {
+  // Measured 2026-12-09 on real community sites: the call returns a success,
+  // the field is empty, and only a screenshot used to show it.
+  const text = actionText('Typed "hello" into textbox "Comment"', report({
+    element: { role: 'textbox', name: 'Comment' },
+    readback: { beforeLength: 9, afterLength: 0, empty: true, unchanged: false },
+  }), TABS)
+  assert.match(text, /read back empty \(0 chars\) after typing/)
+  assert.match(text, /controlled or rich-text editor/)
+  assert.match(text, /mode: "paste"/)
+  assert.match(text, /Markdown mode/)
+})
+
+test('a write that left the field untouched warns with both counts', () => {
+  const text = actionText('Typed "hello" into textbox "Comment"', report({
+    element: { role: 'textbox', name: 'Comment' },
+    readback: { beforeLength: 12, afterLength: 12, empty: false, unchanged: true },
+  }), TABS)
+  assert.match(text, /did not change after typing \(12 → 12 chars\)/)
+  assert.match(text, /mode: "paste"/)
+})
+
+test('a write that landed reads clean, with no warning noise', () => {
+  // The two cases that matter have to stand out: a line on every successful
+  // field would bury them.
+  const text = actionText('Typed "hello" into textbox "Comment"', report({
+    element: { role: 'textbox', name: 'Comment' },
+    readback: { beforeLength: 0, afterLength: 5, empty: false, unchanged: false },
+  }), TABS)
+  assert.doesNotMatch(text, /read back empty|did not change after typing/)
+  assert.doesNotMatch(text, /mode: "paste"|Markdown mode/)
+})
+
 test('a typed result names the text and the element it went into', () => {
   const text = actionText(
     `Typed ${JSON.stringify('a@b.c')} into textbox "Email"`,
