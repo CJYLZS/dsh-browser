@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Config, plainConfig, type BrowserConfig } from '../src/config.ts'
-import { launchArgs, type LaunchConfig } from '../src/browser/launch.ts'
+import { AUTOPLAY_POLICIES, launchArgs, type LaunchConfig } from '../src/browser/launch.ts'
 
 /**
  * Resolve a partial configuration the way the plugin does at load.
@@ -21,9 +21,14 @@ function launchConfig(input: Partial<BrowserConfig> = {}): LaunchConfig {
   return { ...plainConfig(Config(input)), debugPort: 9334 }
 }
 
-/** Whether an argument list carries the autoplay switch. */
+/** The autoplay policy an argument list names, or `undefined` when it names none. */
+function autoplayPolicy(args: readonly string[]): string | undefined {
+  return args.find(arg => arg.startsWith('--autoplay-policy='))?.slice('--autoplay-policy='.length)
+}
+
+/** Whether an argument list carries the autoplay switch this plugin means. */
 function hasAutoplayFlag(args: readonly string[]): boolean {
-  return args.includes('--autoplay-policy=document-user-gesture-required')
+  return autoplayPolicy(args) === 'document-user-activation-required'
 }
 
 test('video autoplay is blocked on the command line by default', () => {
@@ -51,6 +56,25 @@ test('blocking autoplay never mutes the page', () => {
   }
 })
 
+test('the autoplay policy is one Chromium accepts', () => {
+  // Chromium parses this switch as a closed enum and CHECKs on anything else, so
+  // a plausible-looking misspelling crashes the browser instead of being
+  // ignored: `document-user-gesture-required` took Chrome 158 down at launch
+  // with 0x80000003. The four spellings below are the enum from
+  // media/base/media_switches.cc, written out here so neither the emitted
+  // argument nor the exported list can drift onto a value Chromium rejects.
+  const chromiumPolicies = [
+    'document-user-activation-required',
+    'user-gesture-required',
+    'no-user-gesture-required',
+    'user-gesture-required-for-cross-origin',
+  ]
+  assert.deepEqual([...AUTOPLAY_POLICIES], chromiumPolicies)
+  const emitted = autoplayPolicy(launchArgs(launchConfig()))
+  assert.ok(emitted !== undefined, 'blocking autoplay emitted no policy')
+  assert.equal(chromiumPolicies.includes(emitted), true, `--autoplay-policy=${emitted} is not one Chromium accepts`)
+})
+
 test('the autoplay flag sits beside the launch flags it is grouped with', () => {
   const args = launchArgs(launchConfig({ headless: false }))
   // The decisions this plugin makes are its own neighbours; the caller's
@@ -60,14 +84,14 @@ test('the autoplay flag sits beside the launch flags it is grouped with', () => 
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-blink-features=AutomationControlled',
-    '--autoplay-policy=document-user-gesture-required',
+    '--autoplay-policy=document-user-activation-required',
     '--disable-features=CalculateNativeWinOcclusion',
   ])
 })
 
 test('a deployment that adds its own arguments keeps them, and the flags follow', () => {
   const args = launchArgs(launchConfig({ extraArgs: ['--lang=en-US'], blockAutoplay: true }))
-  assert.equal(args.indexOf('--lang=en-US') < args.indexOf('--autoplay-policy=document-user-gesture-required'), true)
+  assert.equal(args.indexOf('--lang=en-US') < args.indexOf('--autoplay-policy=document-user-activation-required'), true)
 })
 
 test('stealth off drops its flag and keeps the port, so one field does not disturb the rest', () => {

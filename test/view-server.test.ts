@@ -13,8 +13,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { WebSocket } from 'ws'
 import { BrowserPool } from '../src/browser/pool.ts'
 import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
-import { attach } from '../src/view/server.ts'
+import { attach, registerStream, STREAM_PATH } from '../src/view/server.ts'
 import { fakeLauncher, type FakeLaunch } from './support/browser.ts'
+import { fakeRouteContext } from './support/routes.ts'
 
 /** One frame's worth of payload, as Chrome sends it. */
 const FRAME = { data: Buffer.from('jpeg').toString('base64'), sessionId: 1, metadata: { deviceWidth: 10, deviceHeight: 10 } }
@@ -65,6 +66,68 @@ class FakeSocket {
     return this.sent.filter((data): data is Buffer => typeof data !== 'string')
   }
 }
+
+test('the viewer route lives while the plugin is loaded and is gone when it unloads', () => {
+  // The upgrade route is the mirror's address. Registering it from a second,
+  // nested fiber is what let issue #4's route go missing while the tools kept
+  // answering, so this pins it to the plugin's own effects.
+  const fake = fakeRouteContext()
+  const { pool } = poolWith()
+  registerStream(fake.ctx, pool)
+  assert.deepEqual(fake.upgrades.map(route => route.path), [STREAM_PATH])
+  assert.deepEqual(fake.warnings, [])
+  fake.unload()
+  assert.deepEqual(fake.upgrades, [], 'unloading left the upgrade route registered')
+})
+
+test('a refused upgrade registration warns with the path instead of failing silently', () => {
+  const fake = fakeRouteContext({ failRegistration: new Error(`webserver: duplicate upgrade route "${STREAM_PATH}"`) })
+  const { pool } = poolWith()
+  registerStream(fake.ctx, pool)
+  assert.deepEqual(fake.upgrades, [])
+  assert.equal(fake.warnings.length, 1, 'a refused registration said nothing')
+  assert.match(String(fake.warnings[0]?.message), /\/dsh-browser\/stream/)
+  fake.unload()
+})
+
+test('an untrusted upgrade is refused before any socket becomes a viewer', () => {
+  // The webserver hands the upgraded socket to this route before any Connection
+  // check runs, so the route's own refusal is the only one there is.
+  const fake = fakeRouteContext({ rejection: 403 })
+  const { pool } = poolWith()
+  registerStream(fake.ctx, pool)
+  const upgrade = fake.upgrades[0]
+  assert.ok(upgrade !== undefined)
+  const written: string[] = []
+  let destroyed = false
+  upgrade.handler(
+    { url: '/dsh-browser/stream?session=session-a', headers: {} },
+    { write: (text: string) => { written.push(text) }, destroy: () => { destroyed = true } },
+    Buffer.alloc(0),
+  )
+  assert.equal(destroyed, true, 'an untrusted socket was kept open')
+  assert.match(String(written[0]), /^HTTP\/1\.1 403 Forbidden/)
+  fake.unload()
+})
+
+test('a viewer that names no session is refused, and still no viewer is attached', () => {
+  const fake = fakeRouteContext()
+  const { pool, launch } = poolWith()
+  registerStream(fake.ctx, pool)
+  const upgrade = fake.upgrades[0]
+  assert.ok(upgrade !== undefined)
+  const written: string[] = []
+  let destroyed = false
+  upgrade.handler(
+    { url: '/dsh-browser/stream', headers: {} },
+    { write: (text: string) => { written.push(text) }, destroy: () => { destroyed = true } },
+    Buffer.alloc(0),
+  )
+  assert.equal(destroyed, true)
+  assert.match(String(written[0]), /^HTTP\/1\.1 400 Bad Request/)
+  assert.equal(launch.browsers.length, 0, 'a refusal started a browser')
+  fake.unload()
+})
 
 test('a viewer that names a page is sent that page frames and address', async () => {
   const { pool, launch } = poolWith()

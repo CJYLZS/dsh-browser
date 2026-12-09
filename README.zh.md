@@ -160,7 +160,7 @@ macOS 与 Linux 用 `<Desktop 安装目录>/resources/runtime/cli/bin/dsh`。装
 | `executablePath` | 空 | 显式指定浏览器可执行文件，用于 channel 查找不到的安装；设置后覆盖 `channel`。 |
 | `headless` | `true` | 无窗口运行。无头没有可被遮挡或最小化的东西，是推荐值。 |
 | `stealth` | `true` | 去掉 Playwright 启动的浏览器所带的两个标记：`navigator.webdriver`，以及无头时写成 `HeadlessChrome/…` 的 UA。 |
-| `blockAutoplay` | `true` | 阻止页面自动播放视频（追加 `--autoplay-policy=document-user-gesture-required`，不静音用户手动播放的声音）。 |
+| `blockAutoplay` | `true` | 阻止页面自动播放视频（追加 `--autoplay-policy=document-user-activation-required`，不静音用户手动播放的声音）。 |
 | `userDataDir` | 空 | 保留型模式解析出的 profile 的父目录。留空用该模式自己的默认位置：`session` 是临时目录下的一份，`workspace` 是 `<项目>/.dsh/browser`。`temp` 完全无视它。必须是绝对路径。 |
 | `profileMode` | `temp` | 谁共享登录态、以及关掉之后还留不留：`temp` 什么都不保留，`session` 每个对话各一份，`workspace` 同一项目的全部对话共用一份。 |
 | `debugPortMin` / `debugPortMax` | `9333` / `9400` | 每会话 CDP 端口的分配范围；每台浏览器取其中最小的空闲端口。改动只影响**之后**启动的浏览器，正在跑的浏览器保留它已经持有的端口。 |

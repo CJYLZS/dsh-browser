@@ -160,7 +160,7 @@ The settings section (Settings → Browser) edits the fields below and reports w
 | `executablePath` | empty | Explicit browser binary, for installs the channel lookup misses; overrides `channel`. |
 | `headless` | `true` | Run without a window. Headless has nothing to occlude or minimize, so it is the recommended value. |
 | `stealth` | `true` | Remove the two markers a Playwright-started browser carries: `navigator.webdriver` and, headless, a user agent spelled `HeadlessChrome/…`. |
-| `blockAutoplay` | `true` | Prevent pages from autoplaying video (`--autoplay-policy=document-user-gesture-required`) without muting sound when a person clicks play. |
+| `blockAutoplay` | `true` | Prevent pages from autoplaying video (`--autoplay-policy=document-user-activation-required`) without muting sound when a person clicks play. |
 | `userDataDir` | empty | Parent directory of the profiles a keeping mode resolves. Empty means that mode's default: a directory under the temporary directory for `session`, `<project>/.dsh/browser` for `workspace`. `temp` ignores it. Must be absolute. |
 | `profileMode` | `temp` | Who shares a sign-in, and whether anything survives the browser: `temp` keeps nothing, `session` gives every conversation its own profile, `workspace` gives every conversation in one project the same one. |
 | `debugPortMin` / `debugPortMax` | `9333` / `9400` | Window the per-session CDP ports are allocated from; each browser takes the lowest free one. Changing it moves where the *next* browser listens and leaves running browsers on the ports they already hold. |

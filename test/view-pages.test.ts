@@ -16,6 +16,7 @@ import type { WebSocket } from 'ws'
 import { registerPages } from '../src/view/pages.ts'
 import { attach } from '../src/view/server.ts'
 import { fakeLauncher, type FakeLaunch } from './support/browser.ts'
+import { fakeRouteContext, type FakeRoute } from './support/routes.ts'
 
 /** A request body, as the client sends it. */
 type Body = Record<string, unknown>
@@ -68,16 +69,10 @@ class FakeViewer {
   }
 }
 
-/** The route as the webserver holds it. */
-interface Route {
-  readonly path: string
-  handler: (request: unknown, response: unknown) => Promise<void>
-}
-
 /** The route plus the browser pool behind it. */
 interface Harness {
   /** The registered route. */
-  readonly route: Route
+  readonly route: FakeRoute
   /** The browsers every ask acts on. */
   readonly pool: BrowserPool
   /** The fake launcher's record of started browsers. */
@@ -94,26 +89,18 @@ interface Harness {
 }
 
 /**
- * Register the route on a context whose `inject` runs its callback, the way the
- * loader does once the services it names exist.
+ * Register the route on a context that records what it owns.
  * @param rejection - the status the connection's trust check answers, if any.
+ * @param failRegistration - when given, the webserver refuses the registration.
  * @returns the route and its pool.
  */
-function registered(rejection?: number): Harness {
+function registered(rejection?: number, failRegistration?: Error): Harness {
   const launch = fakeLauncher()
   const logger = { info: () => {}, warn: () => {} } as unknown as Context['logger']
   const pool = new BrowserPool(plainConfig(Config({})), logger, launch.launch, async () => true)
-  const routes: Route[] = []
-  const scoped = {
-    webServer: { register: (route: Route) => { routes.push(route); return () => {} } },
-    connection: { requestRejection: () => rejection },
-    effect: (install: () => unknown) => { install(); return () => {} },
-  }
-  const ctx = {
-    inject: (_names: readonly string[], callback: (services: unknown) => void) => { callback(scoped) },
-  } as unknown as Context
-  registerPages(ctx, pool)
-  const route = routes[0]
+  const fake = fakeRouteContext({ ...rejection === undefined ? {} : { rejection }, ...failRegistration === undefined ? {} : { failRegistration } })
+  registerPages(fake.ctx, pool)
+  const route = fake.routes[0]
   assert.ok(route !== undefined, 'the route was never registered')
   return {
     route,
@@ -137,6 +124,38 @@ function registered(rejection?: number): Harness {
     },
   }
 }
+
+test('the page route lives while the plugin is loaded and is gone when it unloads', () => {
+  // A route the plugin owns is part of its effects: loading registers it,
+  // unloading takes it away. Found while chasing issue #4 — a route that was
+  // never disposed would answer after the plugin had gone, and one that was
+  // never registered 404s while the tools keep working.
+  const fake = fakeRouteContext()
+  const logger = { info: () => {}, warn: () => {} } as unknown as Context['logger']
+  const launch = fakeLauncher()
+  const pool = new BrowserPool(plainConfig(Config({})), logger, launch.launch, async () => true)
+  registerPages(fake.ctx, pool)
+  assert.deepEqual(fake.routes.map(route => route.path), ['/dsh-browser/pages'])
+  assert.deepEqual(fake.warnings, [])
+  fake.unload()
+  assert.deepEqual(fake.routes, [], 'unloading left the route registered')
+})
+
+test('a refused registration warns with the path instead of failing silently', () => {
+  // The webserver throws when another owner holds the path — two copies of this
+  // plugin, or a stale one. The browser half is unaffected, so the plugin stays
+  // up and the log names the route that will answer 404.
+  const fake = fakeRouteContext({ failRegistration: new Error('webserver: duplicate exact route "/dsh-browser/pages"') })
+  const logger = { info: () => {}, warn: () => {} } as unknown as Context['logger']
+  const launch = fakeLauncher()
+  const pool = new BrowserPool(plainConfig(Config({})), logger, launch.launch, async () => true)
+  registerPages(fake.ctx, pool)
+  assert.deepEqual(fake.routes, [])
+  assert.equal(fake.warnings.length, 1, 'a refused registration said nothing')
+  assert.match(String(fake.warnings[0]?.message), /\/dsh-browser\/pages/)
+  assert.match(String(fake.warnings[0]?.message), /duplicate exact route/)
+  fake.unload()
+})
 
 test('a page ask starts the browser and answers with the page it made', async () => {
   const h = registered()

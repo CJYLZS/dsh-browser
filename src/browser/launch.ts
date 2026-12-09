@@ -79,6 +79,27 @@ async function waitForDebugPort(port: number, timeoutMs: number): Promise<string
 }
 
 /**
+ * The `--autoplay-policy` values Chromium accepts.
+ *
+ * Chromium parses this switch as a closed `AutoplayPolicy` enum and reaches a
+ * `CHECK` on anything else, which takes the browser process down before a page
+ * exists (measured 2026-12-09: `document-user-gesture-required` — one word away
+ * from the legal `document-user-activation-required` — killed Chrome 158 at
+ * `launchPersistentContext` with `0x80000003`). Kept beside the argument list so
+ * a misspelling can be caught without starting a browser.
+ */
+export const AUTOPLAY_POLICIES = [
+  /** Playback waits for the document itself to be activated by a person. */
+  'document-user-activation-required',
+  /** Playback waits for any user gesture. */
+  'user-gesture-required',
+  /** Playback starts without a gesture; this is the permissive spelling. */
+  'no-user-gesture-required',
+  /** A gesture is required for cross-origin playback only. */
+  'user-gesture-required-for-cross-origin',
+] as const
+
+/**
  * The browser arguments one launch is started with.
  *
  * Extracted from {@link launchBrowser} so the decision "which flags does this
@@ -104,10 +125,12 @@ export function launchArgs(config: LaunchConfig): string[] {
   if (config.blockAutoplay) {
     // A page that starts a video by itself spends bandwidth and leaves a trail
     // unlike a person reading it (measured 2026-12-09: a clip played for 76 s
-    // before anyone noticed). This makes playback wait for a real gesture; it
-    // deliberately does not mute anything, because that would also silence the
-    // page a person did press play on.
-    args.push('--autoplay-policy=document-user-gesture-required')
+    // before anyone noticed). This makes playback wait for the document to be
+    // activated by a person; it deliberately does not mute anything, because
+    // that would also silence the page a person did press play on. The value is
+    // one of {@link AUTOPLAY_POLICIES} — Chromium checks it, so an invented
+    // spelling crashes the launch rather than being ignored.
+    args.push('--autoplay-policy=document-user-activation-required')
   }
   if (!config.headless) {
     // Measured in M1: Playwright already passes the backgrounding switches, so

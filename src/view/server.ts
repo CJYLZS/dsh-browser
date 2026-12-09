@@ -28,6 +28,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
 import type { SessionBrowser } from '../browser/session-browser.ts'
 import type { InputMessage } from '../browser/input.ts'
+import { refusalText, registerRoute, rejectionOf } from './route.ts'
 
 /** Path the Sidebar viewer connects to, with the session it watches as a query parameter. */
 export const STREAM_PATH = '/dsh-browser/stream'
@@ -59,38 +60,30 @@ function viewerOf(request: IncomingMessage): { session?: string; page?: string }
  * @param pool - the browsers the route mirrors and drives.
  */
 export function registerStream(ctx: Context, pool: BrowserPool): void {
-  ctx.inject(['webServer', 'connection'], (scoped) => {
-    const server = new WebSocketServer({ noServer: true })
-    scoped.effect(() => {
-      const unregister = scoped.webServer.registerUpgrade({
-        path: STREAM_PATH,
-        handler: (request, socket, head) => {
-          const rejection = scoped.connection.requestRejection(request)
-          if (rejection !== undefined) {
-            socket.write(
-              `HTTP/1.1 ${rejection} ${rejection === 401 ? 'Unauthorized' : 'Forbidden'}\r\n`
-              + 'Connection: close\r\nContent-Length: 0\r\n\r\n',
-            )
-            socket.destroy()
-            return
-          }
-          const { session, page } = viewerOf(request)
-          if (session === undefined) {
-            socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-            socket.destroy()
-            return
-          }
-          server.handleUpgrade(request, socket, head, (client) => {
-            void attach(client, pool, session, page)
-          })
-        },
-      })
-      return () => {
-        unregister()
-        server.close()
+  const server = new WebSocketServer({ noServer: true })
+  registerRoute(ctx, STREAM_PATH, () => ctx.webServer.registerUpgrade({
+    path: STREAM_PATH,
+    handler: (request, socket, head) => {
+      const rejection = rejectionOf(ctx, request)
+      if (rejection !== undefined) {
+        socket.write(
+          `HTTP/1.1 ${rejection} ${refusalText(rejection)}\r\n`
+          + 'Connection: close\r\nContent-Length: 0\r\n\r\n',
+        )
+        socket.destroy()
+        return
       }
-    }, 'dsh-browser: viewer stream')
-  })
+      const { session, page } = viewerOf(request)
+      if (session === undefined) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      server.handleUpgrade(request, socket, head, (client) => {
+        void attach(client, pool, session, page)
+      })
+    },
+  }), () => { server.close() })
 }
 
 /**

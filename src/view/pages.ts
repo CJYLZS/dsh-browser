@@ -23,6 +23,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
+import { refusalText, registerRoute, rejectionOf } from './route.ts'
 
 /** Path a page is opened and closed through. */
 export const PAGES_PATH = '/dsh-browser/pages'
@@ -56,72 +57,70 @@ export type PageRequest =
  * @param pool - the browsers whose pages are opened and closed.
  */
 export function registerPages(ctx: Context, pool: BrowserPool): void {
-  ctx.inject(['webServer', 'connection'], (scoped) => {
-    scoped.effect(() => scoped.webServer.register({
-      kind: 'exact',
-      path: PAGES_PATH,
-      handler: async (request, response) => {
-        const rejection = scoped.connection.requestRejection(request)
-        if (rejection !== undefined) {
-          response.writeHead(rejection, { 'Content-Type': 'text/plain' })
-          response.end(rejection === 401 ? 'Unauthorized' : 'Forbidden')
-          return
-        }
-        if (request.method !== 'POST') {
-          response.writeHead(405, { 'Content-Type': 'text/plain' })
-          response.end('Method Not Allowed')
-          return
-        }
-        const asked = await readBody(request)
-        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-        if (asked === undefined) {
+  registerRoute(ctx, PAGES_PATH, () => ctx.webServer.register({
+    kind: 'exact',
+    path: PAGES_PATH,
+    handler: async (request, response) => {
+      const rejection = rejectionOf(ctx, request)
+      if (rejection !== undefined) {
+        response.writeHead(rejection, { 'Content-Type': 'text/plain' })
+        response.end(refusalText(rejection))
+        return
+      }
+      if (request.method !== 'POST') {
+        response.writeHead(405, { 'Content-Type': 'text/plain' })
+        response.end('Method Not Allowed')
+        return
+      }
+      const asked = await readBody(request)
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      if (asked === undefined) {
+        response.end(JSON.stringify({ ok: false }))
+        return
+      }
+      if (asked.action === 'open') {
+        // Asking for a page is asking for a browser. A browser that cannot
+        // start is not this route's failure to report: its own state says so,
+        // and the pane watching it draws the failure and the control that
+        // recovers it.
+        try {
+          const page = await pool.get(asked.sessionId).openPage({
+            ...asked.url === undefined ? {} : { url: asked.url },
+            ...asked.request === undefined ? {} : { request: asked.request },
+          })
+          response.end(JSON.stringify({
+            ok: true,
+            ...page?.targetId === undefined ? {} : { targetId: page.targetId },
+          }))
+        } catch {
           response.end(JSON.stringify({ ok: false }))
-          return
         }
-        if (asked.action === 'open') {
-          // Asking for a page is asking for a browser. A browser that cannot
-          // start is not this route's failure to report: its own state says so,
-          // and the pane watching it draws the failure and the control that
-          // recovers it.
-          try {
-            const page = await pool.get(asked.sessionId).openPage({
-              ...asked.url === undefined ? {} : { url: asked.url },
-              ...asked.request === undefined ? {} : { request: asked.request },
-            })
-            response.end(JSON.stringify({
-              ok: true,
-              ...page?.targetId === undefined ? {} : { targetId: page.targetId },
-            }))
-          } catch {
-            response.end(JSON.stringify({ ok: false }))
-          }
-          return
-        }
-        // A browser that is not there has no page to close, and looking one up
-        // never starts one: a close is not a request for a browser. A session
-        // with no browser already has what the ask wanted, which is why an
-        // all-close answers ok here instead of failing.
-        const browser = pool.peek(asked.sessionId)
-        if (browser === undefined) {
-          response.end(JSON.stringify('all' in asked ? { ok: true } : { ok: false }))
-          return
-        }
-        if ('all' in asked) {
-          // "This conversation does not want a browser": it is closed and
-          // forgotten here, so every page it held goes with it and the settings
-          // page's row disappears with the browser it described. Forgetting is
-          // the point — the report lists what exists, not what used to — and a
-          // viewer coming back finds nothing to watch rather than a stopped
-          // browser it would have to be told about.
-          await pool.dispose(asked.sessionId)
-          response.end(JSON.stringify({ ok: true }))
-          return
-        }
-        await browser.closePage(asked.targetId)
+        return
+      }
+      // A browser that is not there has no page to close, and looking one up
+      // never starts one: a close is not a request for a browser. A session
+      // with no browser already has what the ask wanted, which is why an
+      // all-close answers ok here instead of failing.
+      const browser = pool.peek(asked.sessionId)
+      if (browser === undefined) {
+        response.end(JSON.stringify('all' in asked ? { ok: true } : { ok: false }))
+        return
+      }
+      if ('all' in asked) {
+        // "This conversation does not want a browser": it is closed and
+        // forgotten here, so every page it held goes with it and the settings
+        // page's row disappears with the browser it described. Forgetting is
+        // the point — the report lists what exists, not what used to — and a
+        // viewer coming back finds nothing to watch rather than a stopped
+        // browser it would have to be told about.
+        await pool.dispose(asked.sessionId)
         response.end(JSON.stringify({ ok: true }))
-      },
-    }), 'dsh-browser: page route')
-  })
+        return
+      }
+      await browser.closePage(asked.targetId)
+      response.end(JSON.stringify({ ok: true }))
+    },
+  }))
 }
 
 /**

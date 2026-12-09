@@ -22,6 +22,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
 import { SessionLabels } from './labels.ts'
+import { refusalText, registerRoute, rejectionOf } from './route.ts'
 
 /** Path the settings page reads the live browser state from. */
 export const STATUS_PATH = '/dsh-browser/status'
@@ -35,34 +36,32 @@ export function registerStatus(ctx: Context, pool: BrowserPool): void {
   // One cache for the route's lifetime: the page polls, and reading a session's
   // title means folding its log.
   const labels = new SessionLabels(ctx)
-  ctx.inject(['webServer', 'connection'], (scoped) => {
-    scoped.effect(() => scoped.webServer.register({
-      kind: 'exact',
-      path: STATUS_PATH,
-      handler: async (request, response) => {
-        const rejection = scoped.connection.requestRejection(request)
-        if (rejection !== undefined) {
-          response.writeHead(rejection, { 'Content-Type': 'text/plain' })
-          response.end(rejection === 401 ? 'Unauthorized' : 'Forbidden')
-          return
-        }
-        response.writeHead(200, {
-          'Content-Type': 'application/json',
-          // The whole point of the route is that a read is never the previous
-          // browsers' answer.
-          'Cache-Control': 'no-store',
-        })
-        // The tab list is read fresh — the titles pages carry now — which is
-        // what the sidebar's 1:1 tabs and the banner's page counts answer with.
-        // Each entry also carries its Session's name, because the page that
-        // reads this lists conversations and not ids.
-        const report = await pool.statusAsync()
-        const named = await Promise.all(report.instances.map(async (instance) => {
-          const title = await labels.titleOf(instance.sessionId)
-          return title === undefined ? instance : { ...instance, title }
-        }))
-        response.end(JSON.stringify({ maxInstances: report.maxInstances, instances: named }))
-      },
-    }), 'dsh-browser: status route')
-  })
+  registerRoute(ctx, STATUS_PATH, () => ctx.webServer.register({
+    kind: 'exact',
+    path: STATUS_PATH,
+    handler: async (request, response) => {
+      const rejection = rejectionOf(ctx, request)
+      if (rejection !== undefined) {
+        response.writeHead(rejection, { 'Content-Type': 'text/plain' })
+        response.end(refusalText(rejection))
+        return
+      }
+      response.writeHead(200, {
+        'Content-Type': 'application/json',
+        // The whole point of the route is that a read is never the previous
+        // browsers' answer.
+        'Cache-Control': 'no-store',
+      })
+      // The tab list is read fresh — the titles pages carry now — which is
+      // what the sidebar's 1:1 tabs and the banner's page counts answer with.
+      // Each entry also carries its Session's name, because the page that
+      // reads this lists conversations and not ids.
+      const report = await pool.statusAsync()
+      const named = await Promise.all(report.instances.map(async (instance) => {
+        const title = await labels.titleOf(instance.sessionId)
+        return title === undefined ? instance : { ...instance, title }
+      }))
+      response.end(JSON.stringify({ maxInstances: report.maxInstances, instances: named }))
+    },
+  }))
 }

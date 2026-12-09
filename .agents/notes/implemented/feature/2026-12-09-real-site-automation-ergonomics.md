@@ -33,7 +33,7 @@ Status: implemented
    - `locateInTree()` 仅在 `nameOf(node)` 零命中时回退匹配 AX `placeholder` 属性与 `description`，保持既有单命中零回归。
    - `pressProbe()` 将顶层拦截元素写入 `globalThis.__dshIntercepted`，`pressPoint()` 解析 `backendNodeId` 并通过 `labels.labelFor(...)` 签发 `ref`，直接附在遮挡拒绝与 `force: true` 回报的 `[ref=...]` 中，随后清空槽位。
 7. **默认阻止视频自动播放开关 `blockAutoplay`**（[src/config.ts](../../../../src/config.ts)、[src/browser/launch.ts](../../../../src/browser/launch.ts)、[src/client/settings-layout.ts](../../../../src/client/settings-layout.ts)、[src/client/settings.tsx](../../../../src/client/settings.tsx)、[src/client/locales.ts](../../../../src/client/locales.ts)）：
-   - 新增 volatile 布尔配置 `blockAutoplay`（默认 `true`），开启时向 Chromium 追加 `--autoplay-policy=document-user-gesture-required`；不加音频静音开关（避免影响用户手动点击播放的声音）。同步接入 `LAUNCH_FIELDS` 与设置页高级区。
+   - 新增 volatile 布尔配置 `blockAutoplay`（默认 `true`），开启时向 Chromium 追加 `--autoplay-policy=document-user-activation-required`（注意必须是 Chromium `AutoplayPolicy` 合法枚举值，曾误写为 `document-user-gesture-required` 导致 Chrome 158 启动 `CHECK` 崩溃，现由 `AUTOPLAY_POLICIES` 与单测钉住）；不加音频静音开关（避免影响用户手动点击播放的声音）。同步接入 `LAUNCH_FIELDS` 与设置页高级区。
 
 ## Consequences
 
@@ -45,4 +45,4 @@ Status: implemented
 
 - **全部留在站点 Playbook 文档里，不改插件**：每次接入新站点都会重复踩相同通用浏览器坑，且需要模型手写大段 `browser_evaluate` 绕路。
 - **在插件里内置特定网站适配逻辑（如小红书 token、B站评论 API）**：维护成本高且违背通用插件边界，明确不采纳。
-- **把 `--mute-audio` 与自动播放策略绑在一起**：会把用户手动点开观看的视频一并静音，因此仅保留 `--autoplay-policy=document-user-gesture-required`。
+- **把 `--mute-audio` 与自动播放策略绑在一起**：会把用户手动点开观看的视频一并静音，因此仅保留 `--autoplay-policy=document-user-activation-required`。
