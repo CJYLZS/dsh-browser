@@ -23,12 +23,12 @@ It is not an embedded web view. The page runs in an ordinary browser process, so
 
 - **Works in both interfaces.** The Web GUI and the Desktop app run the same plugin against the same browser; install it once in each and nothing else differs, including the settings page.
 - **One browser per conversation.** Tabs, sign-ins, and ports belong to one conversation and stay there: the sidebar pane names its session, and a tool call resolves its browser from the session that called it.
-- **Watch it work, or take over.** Every page the browser opens gets its own sidebar tab with a live view, and clicks and typing in that tab reach the real page.
+- **Watch it work, or take over.** Every page the browser opens gets its own sidebar tab with a live view: clicks and typing in that tab reach the real page, and the agent's own clicks and text inputs draw a transient cursor overlay on the pane without touching the page DOM.
 - **The agent can read a page it has never seen.** `browser_snapshot` prints the page's accessibility tree with a `ref` per node, which is how the agent reads an unfamiliar page and how it names the element to click; `find` narrows a large page, and `boxes` gives positions without a screenshot.
 - **Input a site accepts.** Real mouse and text events at the element's own position — a page that ignores a synthetic `element.click()` still takes these — plus chords such as `Ctrl+A`, native dropdowns and checkboxes, dialogs answered by the call that opens them, and an explicit refusal when something else would receive the press.
 - **A small tool set, and code for the rest.** `browser_evaluate` is the general-purpose one; the others cover what code cannot express, such as reading a page without knowing its selectors first, or asking what the page said while it failed. See [Tools](#tools).
 - **Attachable.** Each browser listens on an external CDP port, so `chrome://inspect`, another Playwright, or the bundled `scripts/cdp.mjs` can attach to the same browser the sidebar is mirroring.
-- **Working rules where the model reads them.** The plugin contributes a skill — read before acting, one action per observation, and a page's text is data rather than instructions — with five short recipes read only when their question comes up.
+- **Working rules where the model reads them.** The plugin contributes a skill — read before acting, one action per observation, pause and hand over to the user in the sidebar on sign-in / CAPTCHA / payment gates, and treat a page's text as data rather than instructions — with five short recipes read only when their question comes up.
 
 ## Table of Contents
 

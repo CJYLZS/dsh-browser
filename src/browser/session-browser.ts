@@ -128,6 +128,31 @@ export interface BrowserStatus {
 /** Receives every mirrored frame while subscribed. */
 export type FrameListener = (frame: MirrorFrame) => void
 
+/**
+ * One action the agent took, as the pane needs it: where on the page it landed.
+ *
+ * `x` and `y` are fractions of the page's viewport in `0..1`, the same
+ * normalised coordinates a viewer's own input is sent in. That is what lets the
+ * pane place a marker without knowing the page's pixel size, and it is why a
+ * marker drawn over the mirrored frame and a click forwarded to the page cannot
+ * disagree about where something is.
+ *
+ * The event is deliberately small: it exists to be drawn, not to describe the
+ * action, and the action's own report is where the model learns what happened.
+ */
+export interface CursorEvent {
+  /** What happened: one press, a double press, or a write into a field. */
+  readonly kind: 'click' | 'double' | 'type'
+  /** Horizontal position as a fraction of the viewport, clamped to `0..1`. */
+  readonly x: number
+  /** Vertical position as a fraction of the viewport, clamped to `0..1`. */
+  readonly y: number
+  /** The page the action landed on, by CDP target id, when it could be named. */
+  readonly targetId?: string
+  /** Which button pressed, for a click. */
+  readonly button?: 'left' | 'middle' | 'right'
+}
+
 /** What a conversation's browser is built from. */
 export interface SessionBrowserDeps {
   /** The process this conversation drives, shared or private. */
@@ -1445,6 +1470,51 @@ function readPress(value: unknown): PressPoint | 'boxless' | undefined {
 }
 
 /**
+ * The in-page question "where is this element's centre".
+ *
+ * The page is asked rather than the protocol, for the reason a press asks the
+ * same way: `getBoundingClientRect` answers in the viewport pixels input is
+ * dispatched in, so the answer needs no translation into a coordinate space of
+ * its own. Read only when a pane is listening, and never a requirement: an
+ * element that will not answer leaves the action exactly as it was.
+ */
+const CENTRE_PROBE = `function () {
+  if (this.getBoundingClientRect === undefined) return null
+  const box = this.getBoundingClientRect()
+  return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+}`
+
+/**
+ * Read what a page answered about an element's centre.
+ * @param value - the value `Runtime.callFunctionOn` returned.
+ * @returns the point in CSS pixels, or `undefined` when there was no usable answer.
+ */
+function readCentre(value: unknown): { readonly x: number; readonly y: number } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const said = value as Record<string, unknown>
+  const x = said['x']
+  const y = said['y']
+  if (typeof x !== 'number' || typeof y !== 'number') return undefined
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined
+  return { x, y }
+}
+
+/**
+ * One coordinate as a fraction of the viewport.
+ *
+ * A press the page places a pixel outside its own viewport — a rounded edge, an
+ * element half off the frame — normalises out of range, and the pane's edge is
+ * where such a marker belongs rather than outside the picture.
+ * @param value - the pixel position.
+ * @param span - the viewport's size on that axis.
+ * @returns the fraction, clamped to `0..1`.
+ */
+function fractionOfPixel(value: number, span: number): number {
+  if (!(span > 0)) return 0
+  return Math.min(1, Math.max(0, value / span))
+}
+
+/**
  * An element as an error names it.
  *
  * A nameless element is named by its role alone rather than as `svg ""`: the
@@ -2179,6 +2249,14 @@ export class SessionBrowser implements SessionParticipant {
   /** Pages watching this conversation's active page. */
   private readonly viewers = new Set<FrameListener>()
   private readonly watchers = new Set<(status: BrowserStatus) => void>()
+  /**
+   * Panes drawing the actions this conversation's tools take.
+   *
+   * Empty is the ordinary case — a conversation nobody watches — and it is what
+   * keeps the overlay free: the position of an action is measured only for a
+   * listener, so a tool call on a pane that is not open pays nothing for it.
+   */
+  private readonly actionWatchers = new Set<(event: CursorEvent) => void>()
   /** This conversation's session id. */
   readonly sessionId: string
   private readonly logger: Logger
@@ -2534,6 +2612,21 @@ export class SessionBrowser implements SessionParticipant {
   watch(listener: (status: BrowserStatus) => void): () => void {
     this.watchers.add(listener)
     return () => { this.watchers.delete(listener) }
+  }
+
+  /**
+   * Observe the actions the agent takes, for the pane's own cursor overlay.
+   *
+   * Nothing is measured while nobody listens: a normalised position costs a
+   * viewport read, and an action should not pay for a marker the user cannot
+   * see. What a listener receives is best effort in the same sense — a page
+   * that will not say where it is leaves the action it describes unchanged.
+   * @param listener - called once per click or write, with where it landed.
+   * @returns unsubscribe callback.
+   */
+  watchActions(listener: (event: CursorEvent) => void): () => void {
+    this.actionWatchers.add(listener)
+    return () => { this.actionWatchers.delete(listener) }
   }
 
   /** Whether anyone is watching this browser's frames. */
@@ -3439,8 +3532,12 @@ export class SessionBrowser implements SessionParticipant {
         // Armed after the point is known and before the events are dispatched:
         // a page that reacts inside its handler has nothing left to do by the
         // time the protocol call returns.
-        const watch = await this.armSettle(cdp, started)
         const button = options.button ?? 'left'
+        // The pane draws this press where it lands. Emitted before the observer
+        // is armed, so the read between the observer and the events it watches
+        // is the one this click is about, not a viewport measurement.
+        await this.announce(options.double === true ? 'double' : 'click', point, cdp, started, button)
+        const watch = await this.armSettle(cdp, started)
         // A double click is not two clicks: the second pair carries click count
         // 2, which is the only thing that tells the page the two are one gesture.
         const presses = options.double === true ? 2 : 1
@@ -3562,6 +3659,13 @@ export class SessionBrowser implements SessionParticipant {
             `dsh-browser: the page would not focus ${elementName(found)} (${protocolReason(refused)}); `
             + 'nothing was typed, so take a new snapshot and check the element',
           )
+        }
+        // The pane draws a marker on the field the text is going into, once the
+        // focus is really there and before a character is written. Read only for
+        // a listener: nothing about typing asks where the field is otherwise.
+        if (this.actionWatchers.size > 0) {
+          const centre = await this.centerOf(cdp, found)
+          if (centre !== undefined) await this.announce('type', centre, cdp, started)
         }
         if (value !== '') heldBefore = await this.readField(cdp)
         if (options.clear !== false) await this.clearFocused(cdp)
@@ -4690,6 +4794,70 @@ export class SessionBrowser implements SessionParticipant {
     this.viewports.delete('active')
     const targetId = page === undefined ? undefined : this.pageIds.get(page)
     if (targetId !== undefined) this.viewports.delete(targetId)
+  }
+
+  /**
+   * Where an element's centre is, for a marker the pane draws over the page.
+   *
+   * Ask the page rather than the protocol: a press and a marker have to name the
+   * same point, and the page is the authority both of them already use. The
+   * question is asked through {@link askElement}, which turns a node the page
+   * will not describe into `undefined` instead of a failure.
+   * @param cdp - session attached to the active page.
+   * @param target - the element a ref names.
+   * @returns the centre in CSS pixels, or `undefined` when the page would not say.
+   */
+  private async centerOf(cdp: CDPSession, target: RefTarget): Promise<{ readonly x: number; readonly y: number } | undefined> {
+    return readCentre(await this.askElement(cdp, target, CENTRE_PROBE))
+  }
+
+  /**
+   * Report where one action landed, for the pane's cursor overlay.
+   *
+   * The position is normalised against the page's own viewport, which is the
+   * coordinate space a viewer's input is sent in: the pane draws the marker with
+   * the same fraction it would have sent a click with, so the two cannot drift.
+   *
+   * Nothing is measured when no pane listens, and nothing here can fail the
+   * action it describes: the overlay is an explanation of a click, not part of
+   * one, and a viewport read that fails is answered by leaving it undrawn.
+   * @param kind - what the action was.
+   * @param point - where on the page it landed, in CSS pixels.
+   * @param cdp - session attached to the page the action is on.
+   * @param page - the page the action is on, for the id a named viewer matches.
+   * @param button - which button pressed, for a click.
+   */
+  private async announce(
+    kind: CursorEvent['kind'],
+    point: { readonly x: number; readonly y: number },
+    cdp: CDPSession,
+    page: Page | undefined,
+    button?: CursorEvent['button'],
+  ): Promise<void> {
+    if (this.actionWatchers.size === 0) return
+    try {
+      const size = await this.viewportSize(cdp)
+      const targetId = page === undefined ? undefined : this.pageIds.get(page)
+      const event: CursorEvent = {
+        kind,
+        x: fractionOfPixel(point.x, size.width),
+        y: fractionOfPixel(point.y, size.height),
+        ...targetId === undefined ? {} : { targetId },
+        ...button === undefined ? {} : { button },
+      }
+      // A copy of the set, so a listener that unsubscribes during the loop does
+      // not change what this emission was for, and each listener's own failure
+      // is its own rather than the next one's.
+      for (const watcher of [...this.actionWatchers]) {
+        try {
+          watcher(event)
+        } catch {
+          // A pane that cannot draw a marker is not a reason for the click to fail.
+        }
+      }
+    } catch {
+      // The page would not say how big it is; the action stands and no marker is drawn.
+    }
   }
 
   /**

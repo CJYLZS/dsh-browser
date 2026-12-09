@@ -143,7 +143,25 @@ export async function attach(
       }
       send({ type: 'status', status })
     })
+    // A marker is a claim about the picture in this pane, so a viewer that named
+    // a page is drawn only that page's actions: another page's press normalises
+    // to a point this pane never mirrors, and would put a ring on unrelated
+    // content. The un-named viewer follows the active page and is drawn all of
+    // them, which is the same rule its frames follow.
+    const stopCursor = browser.watchActions((event) => {
+      if (pageId !== undefined && event.targetId !== pageId) return
+      send({
+        type: 'cursor',
+        cursor: {
+          kind: event.kind,
+          x: event.x,
+          y: event.y,
+          ...event.button === undefined ? {} : { button: event.button },
+        },
+      })
+    })
     release = () => {
+      stopCursor()
       stopStatus()
       stopFrames()
     }

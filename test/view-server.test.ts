@@ -14,11 +14,38 @@ import type { WebSocket } from 'ws'
 import { BrowserPool } from '../src/browser/pool.ts'
 import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
 import { attach, registerStream, STREAM_PATH } from '../src/view/server.ts'
-import { fakeLauncher, type FakeLaunch } from './support/browser.ts'
+import { fakeLauncher, type FakeLaunch, type FakePage } from './support/browser.ts'
 import { fakeRouteContext } from './support/routes.ts'
 
 /** One frame's worth of payload, as Chrome sends it. */
 const FRAME = { data: Buffer.from('jpeg').toString('base64'), sessionId: 1, metadata: { deviceWidth: 10, deviceHeight: 10 } }
+
+/** The page fixture a snapshot reads. */
+const AX_TREE = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Form' }, childIds: ['2', '3'] },
+    { nodeId: '2', role: { value: 'textbox' }, name: { value: 'Email' }, backendDOMNodeId: 21 },
+    { nodeId: '3', role: { value: 'button' }, name: { value: 'Send' }, backendDOMNodeId: 31 },
+  ],
+}
+
+/**
+ * What the page answers about a press: where the box is, and what receives it.
+ *
+ * The same answer serves the centre question a typing mark asks, because a page
+ * asked where an element is answers with a point either way.
+ */
+const PRESS = { ok: true, x: 20, y: 30, moved: false, inView: true, mine: true, over: null }
+
+/**
+ * Answer the calls a snapshot, a press, and a field's centre make on one page.
+ * @param page - the page the actions will land on.
+ */
+function answerActions(page: FakePage): void {
+  page.cdp.answers.set('Accessibility.getFullAXTree', AX_TREE)
+  page.cdp.answers.set('DOM.resolveNode', { object: { objectId: 'ref-node' } })
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: PRESS } })
+}
 
 /** A pool over a fake launcher, ready to start. */
 function poolWith(config: Partial<BrowserConfig> = {}): { pool: BrowserPool; launch: FakeLaunch } {
@@ -55,10 +82,15 @@ class FakeSocket {
   }
 
   /** The JSON messages, decoded. */
-  messages(): { type?: string; status?: { state?: string; url?: string }; message?: string }[] {
+  messages(): {
+    type?: string
+    status?: { state?: string; url?: string }
+    message?: string
+    cursor?: { kind?: string; x?: number; y?: number; button?: string }
+  }[] {
     return this.sent
       .filter((data): data is string => typeof data === 'string')
-      .map(data => JSON.parse(data) as { type?: string; status?: { state?: string; url?: string }; message?: string })
+      .map(data => JSON.parse(data) as { type?: string; status?: { state?: string; url?: string }; message?: string; cursor?: { kind?: string; x?: number; y?: number; button?: string } })
   }
 
   /** The binary frames. */
@@ -230,4 +262,104 @@ test('closing over the socket is the page closing, not the browser stopping', as
   await new Promise(resolve => { setImmediate(resolve) })
   assert.equal(opened.closed, true, 'the page the viewer named is the page that closed')
   assert.equal(launch.browsers[0]?.closed, false, 'the browser outlives one of its pages')
+})
+
+// ---- What the agent's own actions put on the pane ------------------------
+//
+// The marker is drawn by the pane, so what crosses the wire is a position in
+// fractions of the page's viewport — the same normalisation a viewer's own
+// input goes out in. These tests assert that frame, and that a pane is only
+// told about the page it mirrors.
+
+test('a viewer is told where the agent clicked, in fractions of the frame', async () => {
+  const { pool, launch } = poolWith()
+  const browser = pool.get('session-a')
+  await browser.ensure()
+  const page = launch.browsers[0]?.pages[0]
+  assert.ok(page !== undefined)
+  answerActions(page)
+  await browser.snapshot()
+  const socket = new FakeSocket()
+  await attach(socket as unknown as WebSocket, pool, 'session-a')
+  await browser.click('e2')
+  assert.deepEqual(
+    socket.messages().filter(message => message.type === 'cursor').map(message => message.cursor),
+    [{ kind: 'click', x: 20 / 1280, y: 30 / 720, button: 'left' }],
+  )
+})
+
+test('a write is drawn on the field it went into, and names no button', async () => {
+  const { pool, launch } = poolWith()
+  const browser = pool.get('session-a')
+  await browser.ensure()
+  const page = launch.browsers[0]?.pages[0]
+  assert.ok(page !== undefined)
+  answerActions(page)
+  await browser.snapshot()
+  const socket = new FakeSocket()
+  await attach(socket as unknown as WebSocket, pool, 'session-a')
+  await browser.type('e1', 'abc')
+  assert.deepEqual(
+    socket.messages().filter(message => message.type === 'cursor').map(message => message.cursor),
+    [{ kind: 'type', x: 20 / 1280, y: 30 / 720 }],
+  )
+})
+
+test('an action on one page is drawn only in the panes that mirror it', async () => {
+  const { pool, launch } = poolWith()
+  const browser = pool.get('session-a')
+  await browser.ensure()
+  const first = launch.browsers[0]?.pages[0]
+  assert.ok(first !== undefined)
+  answerActions(first)
+  // A second page, so there is another pane that must be kept out of this.
+  const opened = launch.browsers[0]?.openPage('https://example.test/other')
+  assert.ok(opened !== undefined)
+  await new Promise(resolve => { setImmediate(resolve) })
+  await browser.selectPage(first.targetId)
+  await browser.snapshot()
+  const own = new FakeSocket()
+  const other = new FakeSocket()
+  const unnamed = new FakeSocket()
+  await attach(own as unknown as WebSocket, pool, 'session-a', first.targetId)
+  await attach(other as unknown as WebSocket, pool, 'session-a', opened.targetId)
+  await attach(unnamed as unknown as WebSocket, pool, 'session-a')
+  await browser.click('e2')
+  const drawn = (socket: FakeSocket): number => socket.messages().filter(message => message.type === 'cursor').length
+  assert.equal(drawn(own), 1, 'the pane mirroring the page was not told')
+  assert.equal(drawn(other), 0, 'a pane mirroring another page was told about this one')
+  assert.equal(drawn(unnamed), 1, 'the viewer following the active page was not told')
+})
+
+test('closing the socket releases the cursor subscription', async () => {
+  const { pool, launch } = poolWith()
+  const browser = pool.get('session-a')
+  await browser.ensure()
+  const page = launch.browsers[0]?.pages[0]
+  assert.ok(page !== undefined)
+  answerActions(page)
+  await browser.snapshot()
+  // The set the route subscribed with, so this can say what the release did
+  // rather than only that a closed socket received nothing — a closed socket
+  // receives nothing whether or not its subscription was dropped.
+  const subscribed = new Set<unknown>()
+  const watchActions = browser.watchActions.bind(browser)
+  browser.watchActions = (listener) => {
+    const stop = watchActions(listener)
+    subscribed.add(listener)
+    return () => { subscribed.delete(listener); stop() }
+  }
+  const socket = new FakeSocket()
+  await attach(socket as unknown as WebSocket, pool, 'session-a')
+  assert.equal(subscribed.size, 1, 'the viewer did not subscribe to actions at all')
+  await browser.click('e2')
+  assert.equal(socket.messages().filter(message => message.type === 'cursor').length, 1)
+  socket.close()
+  assert.equal(subscribed.size, 0, 'closing the socket left the cursor subscription behind')
+  await browser.click('e2')
+  assert.equal(
+    socket.messages().filter(message => message.type === 'cursor').length,
+    1,
+    'a viewer that closed was still sent a mark',
+  )
 })

@@ -16,6 +16,15 @@ import { openPageRequest, restartRoute } from './api.ts'
 import { clipboardChord, clipboardReply, pasteMessage, type ReadingChord } from './clipboard.ts'
 import { AddressGlobe } from './glyph.ts'
 import { keyMessage } from './keys.ts'
+import {
+  clientToFraction,
+  fractionToStage,
+  MARKER_TTL_MS,
+  pruneMarkers,
+  queueMarker,
+  readCursor,
+  type CursorMark,
+} from './overlay.ts'
 import { targetIdOf } from './pages.ts'
 import { streamUrl } from './stream-url.ts'
 import { en, type DshBrowserKey } from './locales.ts'
@@ -66,24 +75,22 @@ function copyOf(t: BrowserBodyProps['t']): (key: DshBrowserKey) => string {
 /**
  * Where a pointer event landed, as a fraction of the frame.
  *
- * The canvas fits the frame into its box with `object-fit: contain`, so the
- * drawn image is smaller than the box on one axis and centred in it. Measuring
- * against the box would offset every click wherever the two aspect ratios
- * differ, which is exactly the case for a wide page in a narrow Sidebar.
+ * The geometry itself lives in `overlay.ts` because the marker the pane draws
+ * for the agent's own presses is placed with the same arithmetic: one division,
+ * so a click forwarded to the page and a ring drawn over it cannot drift.
  * @param element - the canvas the event arrived on.
  * @param clientX - pointer x in viewport coordinates.
  * @param clientY - pointer y in viewport coordinates.
  * @returns the position in `0..1` of the frame, clamped to the frame.
  */
 function fractionOf(element: HTMLCanvasElement, clientX: number, clientY: number): { x: number; y: number } {
-  const rect = element.getBoundingClientRect()
-  if (rect.width === 0 || rect.height === 0 || element.width === 0 || element.height === 0) return { x: 0, y: 0 }
-  const scale = Math.min(rect.width / element.width, rect.height / element.height)
-  const drawnWidth = element.width * scale
-  const drawnHeight = element.height * scale
-  const x = (clientX - rect.left - (rect.width - drawnWidth) / 2) / drawnWidth
-  const y = (clientY - rect.top - (rect.height - drawnHeight) / 2) / drawnHeight
-  return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }
+  return clientToFraction(
+    element.getBoundingClientRect(),
+    element.width,
+    element.height,
+    clientX,
+    clientY,
+  )
 }
 
 /**
@@ -208,6 +215,98 @@ const style: Readonly<Record<string, CSSProperties>> = {
     border: '0.5px solid var(--dsw-alias-border-l2)', background: 'transparent',
     color: 'var(--dsw-alias-label-secondary)',
   },
+  // Where the agent's own actions are drawn. It sits over the canvas — the
+  // element after it paints above — and takes no pointer events, so every
+  // press, wheel and keystroke still reaches the page beneath it.
+  stageOverlay: { position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' },
+  // A mark is a point, not a box: the ring and the dot are centred on it by
+  // their own negative margins, so the animations can own `transform` alone.
+  markerAnchor: { position: 'absolute', width: 0, height: 0, pointerEvents: 'none' },
+  markerRing: {
+    position: 'absolute', left: 0, top: 0, width: '22px', height: '22px',
+    marginLeft: '-11px', marginTop: '-11px', borderRadius: '50%',
+    border: '2px solid var(--dsw-alias-state-business-primary)', opacity: 0,
+  },
+  markerRingSoft: { borderWidth: '1.5px' },
+  markerDot: {
+    position: 'absolute', left: 0, top: 0, width: '7px', height: '7px',
+    marginLeft: '-3.5px', marginTop: '-3.5px', borderRadius: '50%',
+    background: 'var(--dsw-alias-state-business-primary)', opacity: 1,
+  },
+}
+
+/** How long a double click's second ring waits before it starts, in milliseconds. */
+const DOUBLE_RING_DELAY_MS = 110
+
+/**
+ * One transient marker, drawn over the mirrored frame.
+ *
+ * Nothing here touches the page: this is the pane's own overlay, and it takes no
+ * pointer events. The animation uses the Web Animations API rather than a
+ * stylesheet or a CSS transition, because the client bundle has no stylesheet
+ * and a transition cannot describe a pulse that runs once and stops. The
+ * animations are cancelled when the marker unmounts, and how long the marker
+ * exists at all is the parent's timer — one clock, so nothing is drawn after it
+ * was forgotten.
+ * @param props - the marker, already placed in the pane's coordinates.
+ * @returns the marker.
+ */
+function CursorMarker({ mark }: { readonly mark: CursorMark }): ReactElement {
+  const ringRef = useRef<HTMLSpanElement | null>(null)
+  const echoRef = useRef<HTMLSpanElement | null>(null)
+  const dotRef = useRef<HTMLSpanElement | null>(null)
+  useEffect(() => {
+    const running: Animation[] = []
+    /**
+     * Start one animation, when the browser has the API at all.
+     * @param element - what to animate.
+     * @param keyframes - the frames to run.
+     * @param options - duration, delay, and easing.
+     */
+    const play = (element: HTMLElement | null, keyframes: Keyframe[], options: KeyframeAnimationOptions): void => {
+      if (element === null || typeof element.animate !== 'function') return
+      running.push(element.animate(keyframes, options))
+    }
+    if (mark.kind === 'type') {
+      // A field taking text is not a press: one soft ring that swells a little
+      // and fades, so "the agent is writing here" reads without reading as a click.
+      play(ringRef.current, [
+        { opacity: 0.7, transform: 'scale(0.85)' },
+        { opacity: 0.35, transform: 'scale(1)', offset: 0.35 },
+        { opacity: 0, transform: 'scale(1.1)' },
+      ], { duration: MARKER_TTL_MS, easing: 'ease-out' })
+    } else {
+      play(ringRef.current, [
+        { opacity: 0.9, transform: 'scale(0.45)' },
+        { opacity: 0, transform: 'scale(2.4)' },
+      ], { duration: MARKER_TTL_MS, easing: 'cubic-bezier(0.2, 0.6, 0.2, 1)' })
+      play(dotRef.current, [
+        { opacity: 1 },
+        { opacity: 1, offset: 0.55 },
+        { opacity: 0 },
+      ], { duration: MARKER_TTL_MS, easing: 'ease-out' })
+      if (mark.kind === 'double') {
+        // The second ring is what makes a double click look like two: the page
+        // reads the pair as one gesture, and so should the mark.
+        play(echoRef.current, [
+          { opacity: 0.7, transform: 'scale(0.45)' },
+          { opacity: 0, transform: 'scale(2)' },
+        ], {
+          duration: MARKER_TTL_MS - DOUBLE_RING_DELAY_MS,
+          delay: DOUBLE_RING_DELAY_MS,
+          easing: 'ease-out',
+        })
+      }
+    }
+    return () => { for (const animation of running) animation.cancel() }
+  }, [mark.kind])
+  return (
+    <div style={{ ...style.markerAnchor, left: `${String(mark.left)}px`, top: `${String(mark.top)}px` }}>
+      <span ref={ringRef} style={{ ...style.markerRing, ...mark.kind === 'type' ? style.markerRingSoft : {} }} />
+      {mark.kind === 'double' ? <span ref={echoRef} style={style.markerRing} /> : null}
+      {mark.kind === 'type' ? null : <span ref={dotRef} style={style.markerDot} />}
+    </div>
+  )
 }
 
 /** The lock a secure address shows, drawn at the size the bar's icons share. */
@@ -312,6 +411,58 @@ export function BrowserBody({ sessionId, t, useTabInfo }: BrowserBodyProps): Rea
   const [painted, setPainted] = useState(false)
   const [failure, setFailure] = useState<string | undefined>(undefined)
   const [focused, setFocused] = useState(false)
+  /** The marks the agent's own actions have left, oldest first. */
+  const [marks, setMarks] = useState<readonly CursorMark[]>([])
+  const overlayRef = useRef<HTMLDivElement | null>(null)
+  /** The removal timer behind each mark, kept so an unmounted pane leaves none running. */
+  const markTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>())
+  /** Distinguishes two marks at the same point, so a redraw does not restart one's animation. */
+  const markSeqRef = useRef(0)
+
+  /**
+   * Draw one action the agent took, where it landed on the mirrored page.
+   *
+   * The position arrives as fractions of the page's viewport — the same
+   * normalisation the pane's own input leaves in — so the mark is placed with
+   * the geometry `overlay.ts` owns and the two can never disagree. The boxes are
+   * measured now rather than remembered: a mark is a fact about the picture on
+   * screen at this instant, and a pane may have been resized since the last one.
+   * @param cursor - the `cursor` frame's payload, as it came off the wire.
+   */
+  const placeCursor = useCallback((cursor: unknown): void => {
+    const said = readCursor(cursor)
+    if (said === undefined) return
+    const canvas = canvasRef.current
+    const overlay = overlayRef.current
+    if (canvas === null || overlay === null) return
+    // A canvas that has not drawn a frame has no picture to annotate, and no
+    // size to annotate it by.
+    if (canvas.width === 0 || canvas.height === 0) return
+    const box = canvas.getBoundingClientRect()
+    const pane = overlay.getBoundingClientRect()
+    const at = fractionToStage(box.width, box.height, canvas.width, canvas.height, said.x, said.y)
+    if (at === undefined) return
+    const mark: CursorMark = {
+      id: (markSeqRef.current += 1),
+      kind: said.kind,
+      left: at.left + (box.left - pane.left),
+      top: at.top + (box.top - pane.top),
+      at: Date.now(),
+    }
+    setMarks(current => queueMarker(current, mark))
+    const timer = setTimeout(() => {
+      markTimersRef.current.delete(timer)
+      setMarks(current => pruneMarkers(current, Date.now()))
+    }, MARKER_TTL_MS)
+    markTimersRef.current.add(timer)
+  }, [])
+
+  // A pane that goes away takes its timers with it; one left behind would set
+  // state on a component that no longer exists.
+  useEffect(() => () => {
+    for (const timer of markTimersRef.current) clearTimeout(timer)
+    markTimersRef.current.clear()
+  }, [])
 
   /**
    * Draw one received frame.
@@ -362,10 +513,22 @@ export function BrowserBody({ sessionId, t, useTabInfo }: BrowserBodyProps): Rea
           void drawFrame(event.data)
           return
         }
-        const parsed = JSON.parse(event.data) as { type?: string; status?: MirrorStatus; message?: unknown; text?: unknown }
+        const parsed = JSON.parse(event.data) as {
+          type?: string
+          status?: MirrorStatus
+          message?: unknown
+          text?: unknown
+          cursor?: unknown
+        }
         if (parsed.type === 'status' && parsed.status !== undefined) {
           setStatus(parsed.status)
           setFailure(undefined)
+          return
+        }
+        // The agent acted on the page this pane mirrors: draw where it landed.
+        // Nothing here is sent back, and nothing reaches the page.
+        if (parsed.type === 'cursor') {
+          placeCursor(parsed.cursor)
           return
         }
         // A refused action is otherwise invisible: the status the viewer holds is
@@ -385,7 +548,7 @@ export function BrowserBody({ sessionId, t, useTabInfo }: BrowserBodyProps): Rea
       socketRef.current = undefined
       socket?.close()
     }
-  }, [drawFrame, sessionId, pageId, tabId])
+  }, [drawFrame, placeCursor, sessionId, pageId, tabId])
 
   // The agent drives the same browser, so the address bar follows the page
   // rather than owning it.
@@ -612,6 +775,11 @@ export function BrowserBody({ sessionId, t, useTabInfo }: BrowserBodyProps): Rea
             if (message !== undefined) sendInput(message)
           }}
         />
+        {/* What the agent did, drawn over the picture rather than in it: the
+            page never sees this, and the overlay takes no pointer events. */}
+        <div ref={overlayRef} aria-hidden="true" style={style.stageOverlay}>
+          {marks.map(mark => <CursorMarker key={mark.id} mark={mark} />)}
+        </div>
         {note === undefined ? null : (
           <div style={style.note}>
             <div style={style.noteCard}>

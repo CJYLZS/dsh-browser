@@ -191,6 +191,29 @@ test('a click presses the point the page reports for the element', async () => {
   assert.equal(page.cdp.method('Runtime.callFunctionOn')[0]?.params['awaitPromise'], true)
 })
 
+test('a click measures the page for a marker only when a pane is listening', async () => {
+  // The overlay is for the person watching, so a conversation nobody watches
+  // must not pay for it: no viewport read, no second look at where the element
+  // is. This is the difference between "the pane can draw the press" and "every
+  // click in a headless run costs one more protocol call".
+  const { browser, page } = await started()
+  await browser.snapshot()
+  const measured = page.cdp.method('Page.getLayoutMetrics').length
+  await browser.click('e2')
+  assert.equal(
+    page.cdp.method('Page.getLayoutMetrics').length,
+    measured,
+    'an unwatched click measured the viewport for a marker',
+  )
+  const seen: { kind: string; x: number; y: number; targetId?: string; button?: string }[] = []
+  browser.watchActions((event) => { seen.push(event) })
+  await browser.click('e2')
+  assert.deepEqual(seen, [
+    { kind: 'click', x: 20 / 1280, y: 30 / 720, targetId: 'target-0', button: 'left' },
+  ])
+  assert.ok(page.cdp.method('Page.getLayoutMetrics').length > measured, 'a watched click was not measured')
+})
+
 test('a page that reacts inside the click handler is reported as changed', async () => {
   const { browser, page } = await started()
   await browser.snapshot()
