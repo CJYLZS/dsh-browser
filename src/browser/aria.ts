@@ -105,32 +105,37 @@ export interface SnapshotQuery {
 }
 
 /**
- * Read a query the way the tool's `find` parameter writes one.
+ * How a query matches, once the slashes are read.
  *
  * A query wrapped in slashes is a regular expression, for the cases a substring
  * cannot express — `/(sign|log) ?in/i` — and anything else is a substring,
  * matched without regard to case, because a page's capitalisation is not
  * something a caller should have to reproduce from memory.
+ *
+ * The shape is shared with the DOM probe that explains a query nobody answered
+ * (see `hidden.ts`), because a caller's `/sign ?in/i` has to search the same way
+ * whether the page is asked about its tree or about its markup.
+ */
+export type QueryShape =
+  | { readonly kind: 'text'; readonly needle: string }
+  | { readonly kind: 'regex'; readonly source: string; readonly flags: string }
+
+/**
+ * Read a query the way the tool's `find` parameter writes one.
  * @param query - what the caller asked for.
- * @returns the query to test nodes with.
+ * @returns the substring to look for, or the expression source and flags.
  * @throws {Error} when a `/…/` query is not a valid expression.
  */
-export function parseQuery(query: string): SnapshotQuery {
+export function queryShape(query: string): QueryShape {
   const asRegex = /^\/(.*)\/([a-z]*)$/su.exec(query)
-  if (asRegex === null) {
-    const needle = query.toLowerCase()
-    return {
-      described: query,
-      matches: fields => fields.some(field => field.toLowerCase().includes(needle)),
-    }
-  }
+  if (asRegex === null) return { kind: 'text', needle: query.toLowerCase() }
   const source = asRegex[1] ?? ''
   // `g` and `y` make `test` remember where the last call stopped, so the same
   // query would answer differently for every other node it was tried against.
   const flags = (asRegex[2] ?? '').replace(/[gy]/gu, '')
-  let expression: RegExp
+  const withCase = flags.includes('i') ? flags : `${flags}i`
   try {
-    expression = new RegExp(source, flags.includes('i') ? flags : `${flags}i`)
+    new RegExp(source, withCase)
   } catch (error) {
     throw new Error(
       `dsh-browser: ${query} is not a regular expression `
@@ -138,6 +143,27 @@ export function parseQuery(query: string): SnapshotQuery {
       + 'write plain text to match a substring, or /pattern/flags for an expression',
     )
   }
+  return { kind: 'regex', source, flags: withCase }
+}
+
+/**
+ * Read a query the way the tool's `find` parameter writes one.
+ * @param query - what the caller asked for.
+ * @returns the query to test nodes with.
+ * @throws {Error} when a `/…/` query is not a valid expression.
+ */
+export function parseQuery(query: string): SnapshotQuery {
+  const shape = queryShape(query)
+  if (shape.kind === 'text') {
+    const needle = shape.needle
+    return {
+      described: query,
+      matches: fields => fields.some(field => field.toLowerCase().includes(needle)),
+    }
+  }
+  // Built once: the shape has already been proved to compile, and a fresh
+  // expression per node would be one allocation per line printed.
+  const expression = new RegExp(shape.source, shape.flags)
   return { described: query, matches: fields => fields.some(field => expression.test(field)) }
 }
 
@@ -155,6 +181,14 @@ export interface AxSnapshot {
   readonly elided: { readonly budget: number; readonly depth: number }
   /** Labels for nodes the page gained since the snapshot before this one. */
   readonly fresh: ReadonlySet<string>
+  /**
+   * How many nodes answered a `find` query, when one was asked.
+   *
+   * A query answering nothing prints only the sentence that says so, and the
+   * caller of this formatter needs that fact to explain the miss against the
+   * page's markup (see `hidden.ts`) rather than against its tree.
+   */
+  readonly matched?: number
 }
 
 /** How a snapshot is bounded and annotated. */
@@ -841,6 +875,7 @@ export function formatAxTree(nodes: readonly AxNode[], options: SnapshotOptions 
     nodes: nodesPrinted,
     elided: { budget: budgetElided, depth: depthElided },
     fresh,
+    ...options.find === undefined ? {} : { matched },
   }
 }
 

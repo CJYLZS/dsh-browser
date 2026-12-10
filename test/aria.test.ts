@@ -14,7 +14,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { formatAxTree, parseQuery, RefLabels, type AxNode } from '../src/browser/aria.ts'
+import { formatAxTree, parseQuery, queryShape, RefLabels, type AxNode } from '../src/browser/aria.ts'
 
 /**
  * Build one tree node.
@@ -493,6 +493,30 @@ test('a query that matches nothing says so rather than reading as an empty page'
   const snapshot = formatAxTree(RESULTS, { find: parseQuery('nothing here') })
   assert.match(snapshot.text, /Nothing in the page matches "nothing here"/)
   assert.equal(snapshot.nodes, 0)
+  // The count is what the caller of this formatter uses to explain a miss
+  // against the page's markup, so it is reported rather than inferred from the
+  // empty text: a page can print nothing for other reasons.
+  assert.equal(snapshot.matched, 0)
+})
+
+test('a query reports how many nodes answered it, and a plain snapshot reports none', () => {
+  assert.equal(formatAxTree(RESULTS, { find: parseQuery('codex') }).matched, 1)
+  assert.equal(formatAxTree(RESULTS).matched, undefined)
+})
+
+test('a query reads as a substring or as an expression, and the two shapes are shared', () => {
+  // A substring is matched without regard to case, so the stored needle is the
+  // lowercased one — what the DOM probe is handed too.
+  assert.deepEqual(queryShape('Sign In'), { kind: 'text', needle: 'sign in' })
+  assert.deepEqual(queryShape('/sign ?in/'), { kind: 'regex', source: 'sign ?in', flags: 'i' })
+  // `g` and `y` would make `test` remember the last match, so they are dropped
+  // rather than carried into an expression tried against every node in turn.
+  assert.deepEqual(queryShape('/sign/i'), { kind: 'regex', source: 'sign', flags: 'i' })
+  assert.deepEqual(queryShape('/sign/gi'), { kind: 'regex', source: 'sign', flags: 'i' })
+  assert.throws(() => queryShape('/sign(/'), /is not a regular expression/)
+  // The same reader, so the two forms cannot drift apart.
+  assert.equal(parseQuery('SIGN').matches(['log in', 'sign in now']), true)
+  assert.equal(parseQuery('/^sign$/').matches(['sign in now', 'Sign']), true)
 })
 
 test('a query is tested against the properties a line prints, not only its name', () => {

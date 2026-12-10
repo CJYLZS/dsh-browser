@@ -52,7 +52,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Context } from '@deepseek-ai/cordis'
-import ToolRuntime, { RUN_CODE_NAME, jsonSchemaToTs } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { RUN_CODE_NAME, jsonSchemaToTs, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { BrowserPool } from '../src/browser/pool.ts'
 import { Config, plainConfig } from '../src/config.ts'
@@ -109,6 +109,7 @@ const PTC_CALLS: Readonly<Record<string, unknown>> = {
   browser_tabs: { action: 'list' },
   browser_snapshot: {},
   browser_click: { ref: 'e2' },
+  browser_hover: { ref: 'e2' },
   browser_type: { ref: 'e1', value: 'a@b.c' },
   browser_upload: { mode: 'paste', files: [UPLOAD_FIXTURE] },
   browser_wait: { text: 'Send', timeoutMs: 200 },
@@ -381,12 +382,13 @@ test('the visible tool surface is exactly the tools the PTC call table covers', 
   assert.deepEqual([...h.names].sort(), Object.keys(PTC_CALLS).sort())
 })
 
-test('the browser surface is ten tools, and upload declares the modes a program may pass', async () => {
+test('the browser surface is eleven tools, and upload declares the modes a program may pass', async () => {
   const h = await ptcHarness()
   // The count is stated once, here: the set assertion above already fails when a
   // tool arrives without a PTC call, and this says how many there are so a
-  // doc's "n tools" sentence has a number to agree with.
-  assert.equal(h.names.length, 10, `the surface is ${h.names.join(', ')}`)
+  // doc's "n tools" sentence has a number to agree with. It last changed when
+  // `browser_hover` arrived: a gesture no other tool performs.
+  assert.equal(h.names.length, 11, `the surface is ${h.names.join(', ')}`)
   const upload = h.definitions.find(definition => definition.name === 'browser_upload')
   assert.ok(upload !== undefined, 'browser_upload is not registered')
   const parameters = upload.parameters as {
@@ -395,12 +397,16 @@ test('the browser surface is ten tools, and upload declares the modes a program 
   }
   assert.deepEqual(parameters.properties['mode']?.enum, ['input', 'chooser', 'paste'])
   assert.equal(parameters.properties['files']?.type, 'array')
+  assert.equal(parameters.properties['settleMs']?.type, 'integer')
   assert.deepEqual(parameters.required, ['files'])
   const output = upload.output.schema as {
     readonly properties: Record<string, unknown>
   }
   assert.ok(output.properties['mode'] !== undefined, 'an upload result does not say which mode it used')
   assert.ok(output.properties['files'] !== undefined, 'an upload result does not list the files')
+  // The settle summary is optional (it exists only when the call asked for it),
+  // but a program that asked has to be able to read it.
+  assert.ok(output.properties['settle'] !== undefined, 'an upload result cannot say whether the page settled')
 })
 
 test('every tool name is a bare identifier the SDK can declare without quotes', async () => {
@@ -461,7 +467,11 @@ test('the arguments a tool needs are named in the SDK, not erased', async () => 
   // How the text goes in is a parameter on the same tool rather than a tool of
   // its own, and its literals reach a program: an editor that needs a paste can
   // ask for one from its own code.
-  assert.match(jsonSchemaToTs(type.parameters, 1), /mode\?: "type" \| "paste"/)
+  assert.match(jsonSchemaToTs(type.parameters, 1), /mode\?: "type" \| "paste" \| "set"/)
+  // A retried write is a fact the program can branch on, and it has one literal
+  // because `paste` is the only mode a call falls back to.
+  assert.match(jsonSchemaToTs(type.output.schema, 1), /fellBackTo\?: "paste"/)
+  assert.match(jsonSchemaToTs(type.parameters, 1), /submit\?: boolean/)
   // The output side carries the fields a program branches on.
   assert.match(jsonSchemaToTs(click.output.schema, 1), /changed: string\[\]/)
   assert.match(jsonSchemaToTs(click.output.schema, 1), /settled: boolean/)
@@ -533,6 +543,131 @@ test('a program can wait for an element it can act on, and branch on why it did 
   assert.deepEqual(result.value, { matched: false, matches: 1, disabled: 1 })
 })
 
+test('a wait takes a whole time, and a fraction is refused at the schema boundary', async () => {
+  const h = await ptcHarness()
+  const wait = h.definitions.find(definition => definition.name === 'browser_wait')
+  assert.ok(wait !== undefined, 'browser_wait is not registered')
+  const time = (wait.parameters as {
+    readonly properties: Record<string, { readonly type?: string }>
+  }).properties['time']
+  // The integer check lives in the schema and runs before the body: the wait
+  // body has no arithmetic on `time` at all (it is read as the budget and
+  // forwarded as `timeMs`), so a plugin-side rounding bug cannot exist here —
+  // the only source of `"time" must be an integer` is the argument crossing
+  // this boundary as something other than a whole JSON number.
+  assert.equal(time?.type, 'integer')
+
+  const whole = await h.run('return await tools.browser_wait({ time: 50 })')
+  assert.equal(whole.failed, false, `the fixed wait failed: ${whole.message}`)
+  const value = whole.value as { matched?: boolean; waitedMs?: number }
+  assert.equal(value.matched, true)
+  assert.equal(Number.isInteger(value.waitedMs), true)
+
+  const fraction = await h.run('return await tools.browser_wait({ time: 2.5 })')
+  assert.equal(fraction.failed, true, 'a fractional wait time was accepted')
+  assert.match(fraction.message, /"time" must be an integer/)
+})
+
+test('a program can wait for something to go and for an attribute to change', async () => {
+  const h = await ptcHarness()
+  // The page's own answer to "what does data-state say": pending once, then done.
+  let reads = 0
+  h.page.cdp.answers.set('Runtime.callFunctionOn', () => {
+    reads += 1
+    return { result: { value: reads < 2 ? 'pending' : 'done' } }
+  })
+  const result = await h.run([
+    'const gone = await tools.browser_wait({ text: "Not on this page", absent: true, timeoutMs: 100 })',
+    'const changed = await tools.browser_wait({',
+    '  text: "Send", attribute: "data-state", notPattern: "^pending$", timeoutMs: 500,',
+    '})',
+    'return {',
+    '  gone: gone.matched, goneMatches: gone.matches,',
+    '  changed: changed.matched, state: changed.attributeValue,',
+    '}',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  // Both values cross the bridge as what the result schema declares: a wait for
+  // a missing element is matched with no matches, and an attribute wait carries
+  // the value the page ended on.
+  assert.deepEqual(result.value, { gone: true, goneMatches: 0, changed: true, state: 'done' })
+  assert.ok(reads >= 2, `the attribute was read ${String(reads)} time(s)`)
+})
+
+test('a data: URL a wait reports is cut before it reaches the conversation', async () => {
+  const h = await ptcHarness()
+  // The attribute the caller waited for can be hundreds of kilobytes; the value
+  // explains the outcome, it is not the payload.
+  h.page.cdp.answers.set('Runtime.callFunctionOn', {
+    result: { value: `data:image/png;base64,${'A'.repeat(400)}` },
+  })
+  const result = await h.run([
+    'const waited = await tools.browser_wait({',
+    '  text: "Send", attribute: "src", pattern: "^data:", timeoutMs: 200,',
+    '})',
+    'return {',
+    '  matched: waited.matched,',
+    '  length: waited.attributeValue.length,',
+    '  cut: waited.attributeValue.endsWith("\\u2026"),',
+    '}',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  // 200 characters plus the ellipsis: the same value the render quotes.
+  assert.deepEqual(result.value, { matched: true, length: 201, cut: true })
+})
+
+test('a hidden wait that times out still carries the count its schema declares', async () => {
+  const h = await ptcHarness()
+  // The element is there and drawn the whole time, so the answer is a timeout
+  // that says how many matches the page still shows — evidence, not a failure.
+  h.page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: true } })
+  const result = await h.run(
+    'return await tools.browser_wait({ text: "Send", hidden: true, timeoutMs: 150 })',
+  )
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  const value = result.value as { matched?: boolean; visible?: number; matches?: number }
+  assert.equal(value.matched, false)
+  assert.equal(value.visible, 1)
+  assert.equal(value.matches, 1)
+})
+
+test('a wait condition that contradicts itself is refused at the binding', async () => {
+  const h = await ptcHarness()
+  const wait = h.definitions.find(definition => definition.name === 'browser_wait')
+  assert.ok(wait !== undefined, 'browser_wait is not registered')
+  const declared = (wait.parameters as { readonly properties: Record<string, unknown> }).properties
+  for (const parameter of ['absent', 'hidden', 'attribute', 'pattern', 'notPattern']) {
+    assert.ok(declared[parameter] !== undefined, `browser_wait does not declare ${parameter}`)
+  }
+  const result = await h.run([
+    'const answers = {}',
+    'for (const [name, bad] of [',
+    '  ["orphanAbsent", { absent: true }],',
+    '  ["twoStates", { text: "Send", absent: true, hidden: true }],',
+    '  ["stateWithUrl", { text: "Send", hidden: true, url: "ready" }],',
+    '  ["patternAlone", { text: "Send", pattern: "^https://" }],',
+    '  ["badRegex", { text: "Send", attribute: "src", notPattern: "[" }],',
+    '  ["emptyAttribute", { text: "Send", attribute: "" }],',
+    ']) {',
+    '  try {',
+    '    await tools.browser_wait(bad)',
+    '    answers[name] = "accepted"',
+    '  } catch (error) {',
+    '    answers[name] = error.message',
+    '  }',
+    '}',
+    'return answers',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  const answers = result.value as Record<string, string>
+  assert.match(String(answers['orphanAbsent']), /absent without an element to wait for/)
+  assert.match(String(answers['twoStates']), /more than one element state/)
+  assert.match(String(answers['stateWithUrl']), /together with url or time/)
+  assert.match(String(answers['patternAlone']), /pattern without attribute/)
+  assert.match(String(answers['badRegex']), /notPattern "\[", which is not a valid regular expression/)
+  assert.match(String(answers['emptyAttribute']), /empty attribute name/)
+})
+
 test('one program can drive every tool, and each answers with a value', async () => {
   const h = await ptcHarness()
   const result = await h.run(programCallingEveryTool())
@@ -555,6 +690,12 @@ test('one program can drive every tool, and each answers with a value', async ()
   assert.match(String(answers.browser_snapshot?.['text']), /button "Send" \[ref=e2\]/)
   assert.deepEqual(answers.browser_click?.['element'], { role: 'button', name: 'Send' })
   assert.equal(answers.browser_click?.['ref'], 'e2')
+  // A hover answers with the element it moved onto, and with the same account of
+  // the page every other action gives — a program branches on `changed` to know
+  // whether a hover-only menu opened.
+  assert.deepEqual(answers.browser_hover?.['element'], { role: 'button', name: 'Send' })
+  assert.equal(answers.browser_hover?.['ref'], 'e2')
+  assert.equal(Array.isArray(answers.browser_hover?.['changed']), true)
   assert.equal(answers.browser_type?.['value'], 'a@b.c')
   assert.deepEqual(answers.browser_type?.['element'], { role: 'textbox', name: 'Email' })
   // An upload answers with what it actually read, not only with what it was
@@ -844,6 +985,49 @@ test('a locator is an argument a program can pass, and the refusal is catchable'
   assert.match(String(answers['orphanName']), /name without role/)
 })
 
+test('an index is an argument that picks one of several matches, and is refused without a locator', async () => {
+  const h = await ptcHarness()
+  // The page a ref cannot express: the same control name twice. The second
+  // `Stop` is the one index 1 names, in the order a refusal lists them.
+  h.page.cdp.answers.set('Accessibility.getFullAXTree', {
+    nodes: [
+      { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Instances' }, childIds: ['2', '3'] },
+      { nodeId: '2', role: { value: 'button' }, name: { value: 'Stop' }, backendDOMNodeId: 61 },
+      { nodeId: '3', role: { value: 'button' }, name: { value: 'Stop' }, backendDOMNodeId: 62 },
+    ],
+  })
+  const result = await h.run([
+    'const answers = {}',
+    'const clicked = await tools.browser_click({ role: "button", name: "Stop", index: 1 })',
+    'answers.clicked = clicked.element',
+    'for (const [name, bad] of [',
+    '  ["orphan", { index: 0 }],',
+    '  ["both", { ref: "e1", index: 0 }],',
+    '  ["negative", { role: "button", index: -1 }],',
+    ']) {',
+    '  try {',
+    '    await tools.browser_click(bad)',
+    '    answers[name] = "accepted"',
+    '  } catch (error) {',
+    '    answers[name] = error.message',
+    '  }',
+    '}',
+    'return answers',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  const answers = result.value as Record<string, string | Record<string, unknown> | undefined>
+  assert.deepEqual(answers['clicked'], { role: 'button', name: 'Stop' })
+  // The element pressed is the second match: the press path scrolls the element
+  // it is about to press into view, once per click.
+  assert.deepEqual(
+    h.page.cdp.method('DOM.scrollIntoViewIfNeeded').map(call => call.params),
+    [{ backendNodeId: 62 }],
+  )
+  assert.match(String(answers['orphan']), /index without a locator/)
+  assert.match(String(answers['both']), /both ref and index/)
+  assert.match(String(answers['negative']), /0-based/)
+})
+
 test('both element-naming tools offer the same locator set, and text is a locator on both', async () => {
   const h = await ptcHarness()
   const sdk = h.sdk()
@@ -856,7 +1040,7 @@ test('both element-naming tools offer the same locator set, and text is a locato
   // shared locator axes have. `text` names an element on both, so the content
   // parameter had to stop being called `text`: `value` is what the ecosystem
   // calls it (`locator.fill(value)`), and it is what leaves `text` free.
-  for (const parameter of ['ref?: ', 'role?: ', 'name?: ', 'text?: ', 'selector?: ']) {
+  for (const parameter of ['ref?: ', 'role?: ', 'name?: ', 'text?: ', 'selector?: ', 'index?: ']) {
     assert.ok(clickArgs.includes(parameter), `browser_click does not declare ${parameter.trim()}`)
     assert.ok(typeArgs.includes(parameter), `browser_type does not declare ${parameter.trim()}`)
   }
@@ -864,6 +1048,141 @@ test('both element-naming tools offer the same locator set, and text is a locato
   // `text` must be documented as a locator, not as the characters to insert.
   assert.match(sdk, /\n {4}\/\*\* Accessible name to match[^\n]*\n {4}text\?: string;/)
   assert.ok(sdk.includes('role?: string'))
+})
+
+test('a program can move the pointer without pressing, and branch on what the hover changed', async () => {
+  const h = await ptcHarness()
+  // A hover-only menu opens inside the pointer handler, so the page is made to
+  // report a change the way it would for a hover that revealed something.
+  h.page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: h.page.url, title: 'Form', origin: 1_700_000_000_000 } } }
+    }
+    if (expression.includes('__dshSettle')) return { result: { value: { mutations: 2, settled: true } } }
+    return { result: { value: 'evaluated' } }
+  })
+  const result = await h.run([
+    'const answer = await tools.browser_hover({ role: "button", name: "Send" })',
+    'return { changed: answer.changed, element: answer.element, url: answer.url }',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  assert.deepEqual(result.value, {
+    changed: ['dom'],
+    element: { role: 'button', name: 'Send' },
+    url: 'about:blank',
+  })
+  assert.deepEqual(h.runtime.called, ['browser_hover'])
+  // One event left the plugin, and it was a move: a hover that pressed would
+  // open the very menu the caller is trying to look at.
+  assert.deepEqual(
+    h.page.cdp.method('Input.dispatchMouseEvent').map(call => call.params['type']),
+    ['mouseMoved'],
+  )
+})
+
+test('a hover names its place exactly once, and a program hears why', async () => {
+  const h = await ptcHarness()
+  const result = await h.run([
+    'const answers = {}',
+    'for (const [name, bad] of [',
+    '  ["both", { ref: "e2", x: 10, y: 20 }],',
+    '  ["neither", {}],',
+    '  ["half", { x: 10 }],',
+    ']) {',
+    '  try {',
+    '    await tools.browser_hover(bad)',
+    '    answers[name] = "accepted"',
+    '  } catch (error) {',
+    '    answers[name] = error.message',
+    '  }',
+    '}',
+    'return answers',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  const answers = result.value as Record<string, string>
+  assert.match(String(answers['both']), /both an element and x\/y/)
+  assert.match(String(answers['neither']), /needs something to move the pointer onto/)
+  assert.match(String(answers['half']), /x without y/)
+  // Nothing was dispatched for any of the three.
+  assert.deepEqual(h.page.cdp.method('Input.dispatchMouseEvent'), [])
+})
+
+test('a hover can be aimed at a viewport point no element describes', async () => {
+  const h = await ptcHarness()
+  const result = await h.run([
+    'const answer = await tools.browser_hover({ x: 100, y: 200 })',
+    'return { element: answer.element ?? null }',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  assert.deepEqual(result.value, { element: null })
+  assert.deepEqual(
+    h.page.cdp.method('Input.dispatchMouseEvent').map(call => call.params),
+    [{ type: 'mouseMoved', x: 100, y: 200, button: 'none', clickCount: 0 }],
+  )
+})
+
+test('a program can set a controlled field, submit it, and read what the page took', async () => {
+  const h = await ptcHarness()
+  // The page writes through its own prototype setter, which is the one shape a
+  // program needs to be able to ask for: a React/Vue field drops typed
+  // characters but commits a value+input event.
+  h.page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => {
+    const source = String(params['functionDeclaration'] ?? '')
+    if (source.includes('getOwnPropertyDescriptor')) return { result: { value: { kind: 'set', value: 'a@b.c' } } }
+    return { result: { value: PRESS } }
+  })
+  const result = await h.run([
+    'const answer = await tools.browser_type({',
+    '  role: "textbox", name: "Email", value: "a@b.c", mode: "set", submit: true,',
+    '})',
+    'return { element: answer.element, key: answer.key ?? null }',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  assert.deepEqual(result.value, { element: { role: 'textbox', name: 'Email' }, key: 'Enter' })
+  // Nothing was typed; the setter wrote the value, and Enter followed it.
+  assert.deepEqual(h.page.cdp.method('Input.insertText'), [])
+  assert.deepEqual(
+    h.page.cdp.method('Input.dispatchKeyEvent').map(call => call.params['key']),
+    ['Enter', 'Enter'],
+  )
+})
+
+test('submit and key are the same keystroke, so a program that gives both hears why', async () => {
+  const h = await ptcHarness()
+  const result = await h.run([
+    'try {',
+    '  await tools.browser_type({ ref: "e1", value: "x", submit: true, key: "Enter" })',
+    '  return "accepted"',
+    '} catch (error) {',
+    '  return error.message',
+    '}',
+  ].join('\n'))
+  assert.equal(result.failed, false)
+  assert.match(String(result.value), /both submit and key/)
+  assert.deepEqual(h.page.cdp.method('Input.dispatchKeyEvent'), [])
+})
+
+test('a program can ask an upload to wait for the page to settle, and read the summary', async () => {
+  const h = await ptcHarness()
+  h.page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: h.page.url, title: 'Form', origin: 1_700_000_000_000 } } }
+    }
+    if (expression.includes('Date.now()')) {
+      return { result: { value: { settled: true, images: ['https://cdn.test/a.png'], text: 'a.png' } } }
+    }
+    if (expression.includes('readImages')) return { result: { value: { images: [], text: '' } } }
+    return { result: { value: 'evaluated' } }
+  })
+  const result = await h.run([
+    `const answer = await tools.browser_upload({ mode: "paste", files: [${JSON.stringify(UPLOAD_FIXTURE)}], settleMs: 50 })`,
+    'return answer.settle',
+  ].join('\n'))
+  assert.equal(result.failed, false, `the program failed: ${result.message}`)
+  // The summary is a value a program branches on, not a sentence in the render.
+  assert.deepEqual(result.value, { settled: true, images: ['https://cdn.test/a.png'], textChanged: 'a.png' })
 })
 
 test('browser_type can find its field by text without guessing the role', async () => {
@@ -1024,6 +1343,41 @@ test('an inlined capture on a model without image input is refused before anythi
   assert.match(result.error?.message ?? '', /does not declare image input/)
   assert.match(result.error?.message ?? '', /drop inline/)
   assert.deepEqual(h.page.cdp.method('Page.captureScreenshot'), [])
+})
+
+test('a capture on a scaled display answers whole pixels, and the result schema accepts them', async () => {
+  const h = await ptcHarness()
+  // The measured failure (2026-12-10, Windows at 125% and 150%): the visual
+  // viewport is a fraction of a CSS pixel, the tool reported it as it came, and
+  // the harness refused the whole result — `"value.width" must be an integer` —
+  // while the JPEG had already been written.
+  h.page.cdp.answers.set('Page.getLayoutMetrics', {
+    cssVisualViewport: { clientWidth: 1236.6667, clientHeight: 1225.3333 },
+    cssContentSize: { width: 1236.6667, height: 2450.6667 },
+  })
+  const result = await h.ctx.tools.execute({
+    callId: 'scaled-capture',
+    name: 'browser_screenshot',
+    arguments: {},
+    signal: new AbortController().signal,
+    agent: agentFor('session-a'),
+  }) as {
+    isError: boolean
+    value?: { path: string; width: number; height: number; bytes: number }
+    error?: { message: string }
+  }
+  assert.equal(result.isError, false, `the capture was refused: ${result.error?.message ?? ''}`)
+  const value = result.value
+  assert.ok(value !== undefined, 'a successful capture carried no value')
+  assert.equal(value.width, 1237)
+  assert.equal(value.height, 1225)
+  assert.equal(Number.isInteger(value.width) && Number.isInteger(value.height), true)
+  // The result is what the schema declares, checked here as well as by the
+  // registry: this is the validation that used to fail.
+  const definition = h.definitions.find(entry => entry.name === 'browser_screenshot')
+  assert.ok(definition !== undefined)
+  assert.deepEqual(validateJsonSchemaValue(definition.output.schema, value, 'value'), [])
+  rmSync(value.path, { force: true })
 })
 
 test('a capture cannot ask for the whole page and one element at once', async () => {

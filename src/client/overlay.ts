@@ -42,9 +42,11 @@ export interface StagePoint {
 /**
  * What one transient marker depicts.
  *
- * `click` and `double` are presses at a point; `type` is a field taking text.
+ * `click` and `double` are presses at a point; `type` is a field taking text;
+ * `hover` is a pointer arriving somewhere without pressing anything, which is
+ * the one of the four that must not be drawn as a press.
  */
-export type CursorKind = 'click' | 'double' | 'type'
+export type CursorKind = 'click' | 'double' | 'type' | 'hover'
 
 /** One marker the pane has placed and has not yet forgotten. */
 export interface CursorMark {
@@ -199,7 +201,7 @@ export function readCursor(
   if (typeof value !== 'object' || value === null) return undefined
   const said = value as Record<string, unknown>
   const kind = said['kind']
-  if (kind !== 'click' && kind !== 'double' && kind !== 'type') return undefined
+  if (kind !== 'click' && kind !== 'double' && kind !== 'type' && kind !== 'hover') return undefined
   const x = said['x']
   const y = said['y']
   if (typeof x !== 'number' || typeof y !== 'number') return undefined

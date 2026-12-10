@@ -12,8 +12,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   describeLocator,
+  indexedCandidate,
   locateAmbiguousError,
   locateInTree,
+  locateIndexError,
   locateMissError,
   locatorIsTreeShaped,
   preferVisible,
@@ -182,6 +184,56 @@ test('a locator is described the way the caller wrote it', () => {
   assert.equal(locatorIsTreeShaped(nothing), false)
 })
 
+test('an index is part of how a locator is described', () => {
+  // A refusal that dropped the index would describe a different call than the
+  // one that was made, and the caller would look for the wrong element.
+  assert.equal(describeLocator({ role: 'button', name: 'Open', index: 1 }), 'button "Open" at index 1')
+  assert.equal(describeLocator({ text: 'Docs', index: 0 }), 'text "Docs" at index 0')
+  assert.equal(describeLocator({ selector: '.row', index: 3 }), 'selector ".row" at index 3')
+})
+
+test('an index takes the candidate it names, counting from zero', () => {
+  const found = locateInTree(TREE, { role: 'button', name: 'Open' })
+  assert.equal(indexedCandidate(found, { role: 'button', name: 'Open', index: 0 })?.backendNodeId, 12)
+  // The second line of the refusal is index 1: the list order is the order the
+  // caller was shown, not some CSS notion of position.
+  assert.equal(indexedCandidate(found, { role: 'button', name: 'Open', index: 1 })?.backendNodeId, 21)
+  // No index means the caller has not chosen, so nothing is chosen here either.
+  assert.equal(indexedCandidate(found, { role: 'button', name: 'Open' }), undefined)
+})
+
+test('an index past the last match names the count and the indexes that exist', () => {
+  const found = locateInTree(TREE, { role: 'button', name: 'Open' })
+  const error = locateIndexError({ role: 'button', name: 'Open', index: 2 }, found.length)
+  assert.match(error.message, /button "Open" has no element at index 2/)
+  assert.match(error.message, /it matches 2 elements, which are at indexes 0 to 1/)
+})
+
+test('an index against nothing says the locator matches nothing', () => {
+  const error = locateIndexError({ text: 'gone', index: 0 }, 0)
+  assert.match(error.message, /has no element at index 0: it matches nothing/)
+  assert.doesNotMatch(error.message, /indexes 0 to/)
+})
+
+test('a negative or fractional index is refused as a malformed question', () => {
+  // Counting from the end is a different feature, and this is not it: -1 names
+  // nothing rather than the last match. The refusal still says how many there
+  // were, because that is what tells the caller whether it was close.
+  const negative = locateIndexError({ role: 'button', index: -1 }, 2)
+  assert.match(negative.message, /index -1/)
+  assert.match(negative.message, /0-based/)
+  assert.match(negative.message, /it matches 2 elements/)
+  assert.match(locateIndexError({ role: 'button', index: 0.5 }, 2).message, /0-based/)
+})
+
+test('an ambiguity refusal tells the caller it can pick one by index', () => {
+  const found = locateInTree(TREE, { role: 'button', name: 'Open' })
+  const error = locateAmbiguousError({ role: 'button', name: 'Open' }, found)
+  // The refusal's own list is the index's order, which is what makes the advice
+  // usable without a snapshot.
+  assert.match(error.message, /pass index to pick one of them/)
+})
+
 test('an invisible duplicate of one control does not make it ambiguous', () => {
   // A page can hold the same control twice — a `0x0` template copy beside the
   // one on screen — and a caller naming it once is asking for the one it can
@@ -282,5 +334,62 @@ test('a name match means the placeholder fallback never runs', () => {
 
 test('a placeholder that says nothing still leaves the locator a miss', () => {
   assert.deepEqual(locateInTree(PLACEHOLDER_TREE, { text: 'not on this page' }), [])
+})
+
+/**
+ * A page whose text lives in a field rather than in a name.
+ *
+ * The accessibility tree reports what a `<textarea>` or `<input>` holds as
+ * `value`, not as a name or a text run, so this is the shape a `text` locator
+ * could not name before — and the one a wait for a placeholder to disappear
+ * needs most.
+ */
+const FIELD_TREE: AxNode[] = [
+  { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Compose' }, backendDOMNodeId: 1, childIds: ['2', '3'] },
+  {
+    nodeId: '2',
+    role: { value: 'textbox' },
+    name: { value: 'Caption' },
+    value: { value: '![Uploading image]' },
+    backendDOMNodeId: 200,
+  },
+  // A slider's value is state, not words: matching it would turn a text search
+  // into a state search nobody asked for.
+  { nodeId: '3', role: { value: 'slider' }, name: { value: 'Volume' }, value: { value: '50' }, backendDOMNodeId: 201 },
+]
+
+test('text finds what a text field holds, not only its name', () => {
+  // A snapshot prints `value="![Uploading image]"`, so a caller that can read it
+  // there has to be able to name it here.
+  assert.deepEqual(
+    locateInTree(FIELD_TREE, { text: 'uploading image' }).map(candidate => candidate.backendNodeId),
+    [200],
+  )
+})
+
+test('value is text only for the roles whose value is words', () => {
+  assert.deepEqual(locateInTree(FIELD_TREE, { text: '50' }), [], 'a slider value was searched as text')
+})
+
+test('a name still means the accessible name, never the value', () => {
+  // `name` is the label, and `text` is what the element says; reading the value
+  // for `name` would make the two parameters the same question.
+  assert.deepEqual(locateInTree(FIELD_TREE, { role: 'textbox', name: 'Uploading' }), [])
+  assert.deepEqual(locateInTree(FIELD_TREE, { role: 'textbox', name: 'Caption' }).map(candidate => candidate.backendNodeId), [200])
+})
+
+test('a field that no longer holds the words stops answering text', () => {
+  const cleared: AxNode[] = [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Compose' }, backendDOMNodeId: 1, childIds: ['2', '3'] },
+    {
+      nodeId: '2',
+      role: { value: 'textbox' },
+      name: { value: 'Caption' },
+      value: { value: '' },
+      backendDOMNodeId: 200,
+    },
+    { nodeId: '3', role: { value: 'slider' }, name: { value: 'Volume' }, value: { value: '50' }, backendDOMNodeId: 201 },
+  ]
+  assert.deepEqual(locateInTree(cleared, { text: 'Uploading' }), [])
 })
 

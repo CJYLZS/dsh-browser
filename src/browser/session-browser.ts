@@ -53,11 +53,23 @@ import {
   type SnapshotTarget,
 } from './aria.ts'
 import { mergeFrameTrees, type FrameTree } from './frame-trees.ts'
+import {
+  hiddenMatchProbe,
+  hiddenNote,
+  hiddenQueryOf,
+  hiddenQueryOfFind,
+  NO_HIDDEN,
+  readHiddenMatches,
+  type HiddenMatches,
+  type HiddenQuery,
+} from './hidden.ts'
 import { pageInfoFromMetrics, type PageInfo } from './page-info.ts'
 import {
   entryInTree,
+  indexedCandidate,
   locateAmbiguousError,
   locateInTree,
+  locateIndexError,
   locateMissError,
   locatorIsTreeShaped,
   preferVisible,
@@ -148,8 +160,8 @@ export type FrameListener = (frame: MirrorFrame) => void
  * action, and the action's own report is where the model learns what happened.
  */
 export interface CursorEvent {
-  /** What happened: one press, a double press, or a write into a field. */
-  readonly kind: 'click' | 'double' | 'type'
+  /** What happened: one press, a double press, a write into a field, or a pointer arriving. */
+  readonly kind: 'click' | 'double' | 'type' | 'hover'
   /** Horizontal position as a fraction of the viewport, clamped to `0..1`. */
   readonly x: number
   /** Vertical position as a fraction of the viewport, clamped to `0..1`. */
@@ -212,15 +224,50 @@ const SETTLE_MAX_MS = 3_000
 /**
  * How long `mode: 'chooser'` waits for the browser to report a file chooser.
  *
- * A chooser is opened by a press, so it arrives within the same gesture; five
- * seconds is long enough for a page that creates the input from a promise and
- * short enough that a control which never opens one says so while the caller is
- * still reading the result. A caller can name its own budget.
+ * A chooser is opened by a press, so it arrives within the same gesture, but the
+ * page in front of it may be doing work first: measured 2026-12-10, a control
+ * that builds its input from a promise after an XHR was still not answering
+ * within five seconds on a slow host, and the old default turned that into "no
+ * file chooser opened". Ten seconds is long enough for that page and short
+ * enough that a control which never opens one says so while the caller is still
+ * reading the result. A caller can name its own budget.
  */
-const CHOOSER_TIMEOUT_MS = 5_000
+const CHOOSER_TIMEOUT_MS = 10_000
 
 /** The most a caller may ask `mode: 'chooser'` to wait, in milliseconds. */
 const CHOOSER_TIMEOUT_MAX_MS = 30_000
+
+/**
+ * How long an upload may be watched for the page to turn it into a result.
+ *
+ * Zero means "do not watch", which is the default: watching is a question about
+ * one kind of page — an editor that inserts a placeholder and replaces it once
+ * the upload lands — and every other upload should not pay for it. A caller that
+ * asks for it chooses a budget up to {@link UPLOAD_SETTLE_MAX_MS}, and reaching
+ * that budget is reported rather than thrown.
+ */
+const UPLOAD_SETTLE_MAX_MS = 60_000
+
+/** How often the page is asked whether the upload has settled, in milliseconds. */
+const UPLOAD_SETTLE_POLL_MS = 250
+
+/**
+ * How much longer than its budget the host waits for the page's own poll.
+ *
+ * The poll runs inside the page and gives up by itself; this is the answer for a
+ * page that stops running script mid-upload, and it is the reason the wait is
+ * bounded here rather than trusted to the page.
+ */
+const UPLOAD_SETTLE_GRACE_MS = 2_000
+
+/** Longest one image URL a settle summary reports, in characters. */
+const SETTLE_URL_MAX = 200
+
+/** Longest the changed text a settle summary reports may be, in characters. */
+const SETTLE_TEXT_MAX = 200
+
+/** Most image URLs a settle summary reports, so a gallery cannot fill the result. */
+const SETTLE_IMAGES_MAX = 10
 
 /**
  * The budget a chooser gets, from the caller's option or the default.
@@ -228,7 +275,7 @@ const CHOOSER_TIMEOUT_MAX_MS = 30_000
  * @returns a positive budget, capped at {@link CHOOSER_TIMEOUT_MAX_MS}.
  * @throws {Error} when the requested budget is not a positive number.
  */
-function chooserBudget(asked: number | undefined): number {
+export function chooserBudget(asked: number | undefined): number {
   const value = asked ?? CHOOSER_TIMEOUT_MS
   if (!Number.isFinite(value) || value <= 0) {
     throw new Error(
@@ -237,6 +284,33 @@ function chooserBudget(asked: number | undefined): number {
   }
   return Math.min(value, CHOOSER_TIMEOUT_MAX_MS)
 }
+
+/**
+ * The settle budget an upload was asked to watch, 0 when it asked for none.
+ * @param asked - what the caller asked for, when it asked.
+ * @returns the budget in milliseconds, never negative and never above the cap.
+ * @throws {Error} when the budget is not a whole non-negative number.
+ */
+export function uploadSettleBudget(asked: number | undefined): number {
+  if (asked === undefined) return 0
+  if (!Number.isInteger(asked) || asked < 0 || asked > UPLOAD_SETTLE_MAX_MS) {
+    throw new Error(
+      `dsh-browser: browser_upload was given settleMs ${String(asked)}; settleMs is a whole number of `
+      + `milliseconds from 0 to ${String(UPLOAD_SETTLE_MAX_MS)}, where 0 watches nothing`,
+    )
+  }
+  return asked
+}
+
+/**
+ * How long the hidden-match probe may take before it counts as unanswered.
+ *
+ * The probe is synchronous and read-only, so a page that answers at all answers
+ * at once; the budget is for the page that does not — a wedged renderer, a
+ * document being torn down. It runs on a path that is already explaining a
+ * failure, and must never become the failure.
+ */
+const HIDDEN_PROBE_MS = 2_000
 
 /**
  * How long one attempt to stop a cancelled call's page is given.
@@ -427,12 +501,53 @@ export interface DialogPolicy {
  */
 const WAIT_POLL_MS = 250
 
+/**
+ * What a value of one DOM attribute has to look like for a wait to be over.
+ *
+ * The pattern is compiled by the tool layer, once, before the wait starts: an
+ * exhausted budget is a poor way to learn that a regular expression never
+ * parsed. A value the page says does not exist (`getAttribute` answering
+ * `null`) satisfies none of the rules, including `notPattern` — "no `src` yet"
+ * is not "a `src` that stopped being a `blob:`", and reporting the second for
+ * the first is how a caller proceeds on an image that is not there.
+ */
+export interface AttributeCondition {
+  /** The attribute's name, as `getAttribute` spells it. */
+  readonly name: string
+  /** The value has to match this expression. */
+  readonly pattern?: RegExp
+  /** The value has to not match this expression. */
+  readonly notPattern?: RegExp
+}
+
 /** A condition one call waits for instead of acting immediately. */
 export interface WaitCondition {
   /** Wait until an element this locator names is on the page. */
   readonly locator?: Locator
   /** Wait until the element this locator names can actually take a press. */
   readonly enabled?: boolean
+  /**
+   * Wait until the element this locator names is gone.
+   *
+   * Gone means the page answers the locator with nothing — or, with `index`,
+   * with no element at that position. It is the other half of "appear": a
+   * placeholder that is removed once the work finishes, a draft badge that
+   * clears, an editing overlay that goes away.
+   */
+  readonly absent?: boolean
+  /**
+   * Wait until the element this locator names is no longer drawn.
+   *
+   * The match may still be in the DOM; what has to hold is that none of the
+   * matched elements is visible — no box, `display: none`, `visibility: hidden`
+   * or `collapse`, `opacity: 0`, the `hidden` attribute, or an ancestor that
+   * hides it. With `index` only that element is asked about. The difference
+   * from `absent` is the one a caller usually meets: a control that is hidden
+   * rather than removed.
+   */
+  readonly hidden?: boolean
+  /** Wait until the element this locator names has an attribute in the shape this asks for. */
+  readonly attribute?: AttributeCondition
   /** Wait until the address the page shows contains this text, without regard to case. */
   readonly url?: string
   /** Wait this long with nothing to observe: the last resort, for a page that cannot be asked yet. */
@@ -471,6 +586,23 @@ export interface WaitReport {
    * by that name has appeared".
    */
   readonly disabled?: number
+  /**
+   * How many of the matched elements the page says are still drawn, when the
+   * condition asked for them to be hidden and they were not.
+   *
+   * "The element is hidden" and "the element is there but an ancestor still
+   * shows it" are different next steps, and only this count tells them apart.
+   */
+  readonly visible?: number
+  /**
+   * The attribute value the page reported when the condition asked for one.
+   *
+   * Present on both outcomes, because the value is the answer: a timeout that
+   * only said "the pattern did not match" would send the caller looking for the
+   * element when the attribute was simply still `blob:…`. Absent means the page
+   * reported no value — the attribute is not set.
+   */
+  readonly attributeValue?: string
   /** What the page changed while the wait ran, the first few of them. */
   readonly changes?: readonly DomChange[]
   /** How many further changes were seen and are not itemised here. */
@@ -658,6 +790,16 @@ export interface ActionReport {
    * fixes them.
    */
   readonly readback?: ActionReadback
+  /**
+   * The mode a call retried with when its first write left the field untouched.
+   *
+   * Only `paste` today, and only for a typing call that typed characters and was
+   * read back unchanged: a controlled editor is the shape this exists for — it
+   * takes the characters out of the DOM again, but a paste event is what its own
+   * model actually commits. Present only when the retry landed; a retry that
+   * changed nothing is an error instead.
+   */
+  readonly fellBackTo?: 'paste'
 }
 
 /** A snapshot plus where in the page it was taken. */
@@ -683,9 +825,31 @@ export type ElementTarget = string | Locator
  * `'type'` inserts characters, which is what a plain input wants. `'paste'`
  * offers the text to the page as a paste event, which is what a rich-text
  * editor wants: those keep their own model of the document and only commit
- * whole blocks they parsed themselves.
+ * whole blocks they parsed themselves. `'set'` writes a form control's `value`
+ * through its own prototype setter and dispatches `input`/`change`, which is
+ * what a React- or Vue-controlled `<input>`/`<textarea>` needs: those listen for
+ * the event but replace the value from their own state, so characters typed
+ * into the DOM are dropped while the model never hears about them.
  */
-export type TypingMode = 'type' | 'paste'
+export type TypingMode = 'type' | 'paste' | 'set'
+
+/**
+ * What a page ended up showing after an upload the caller asked to watch.
+ *
+ * The three fields answer the question a caller has after an upload that looked
+ * like it worked: did the page replace its temporary `blob:`/`data:` URL with a
+ * real one, and does the editor it was pasted into still say "uploading"? They
+ * are a summary, not a promise: `settled: false` means the budget ran out with
+ * the page still mid-flight, which is a fact worth reporting and not an error.
+ */
+export interface UploadSettle {
+  /** Whether the page turned the upload into something final inside the budget. */
+  readonly settled: boolean
+  /** The image URLs the page ended with that were not there before, clipped. */
+  readonly images?: readonly string[]
+  /** The editable region's text after it changed, clipped. */
+  readonly textChanged?: string
+}
 
 /**
  * What one upload did, in the words the mode it used calls for.
@@ -699,13 +863,21 @@ export interface UploadReport extends ActionReport {
   readonly mode: UploadMode
   /** The files, in the order the caller named them. */
   readonly files: readonly UploadFile[]
+  /**
+   * What the page showed after the upload, when the call asked to watch it.
+   *
+   * Deliberately not called `settled`: that word already means "the DOM stopped
+   * mutating" on every action report, and this is a different question — whether
+   * the page finished turning the upload into a URL.
+   */
+  readonly settle?: UploadSettle
 }
 
 /**
  * The options one upload may set.
  *
- * `target` is required by the two path-based modes 鈥?a file input to fill, or a
- * control whose press opens the chooser 鈥?and optional for `paste`, where the
+ * `target` is required by the two path-based modes — a file input to fill, or a
+ * control whose press opens the chooser — and optional for `paste`, where the
  * focus is a legitimate place to send the event.
  */
 export interface UploadOptions {
@@ -715,6 +887,8 @@ export interface UploadOptions {
   readonly target?: ElementTarget
   /** How long `chooser` waits for the browser to report a file chooser. */
   readonly timeoutMs?: number
+  /** How long to watch the page settle after the upload; `0` watches nothing. */
+  readonly settleMs?: number
   /** The directory a relative file path is resolved against. */
   readonly baseDir?: string
   /** How to answer a dialog the upload opens. */
@@ -1607,6 +1781,21 @@ function boxlessError(target: { readonly role: string; readonly name: string }):
 }
 
 /**
+ * Whether a refusal means the element is not drawn at all.
+ *
+ * One refusal says that — the boxless one above — and it is the moment the DOM
+ * can explain why (see `explainedRefusal`). Classified by its words, the way
+ * `elementGone` classifies Chrome's: the sentence is this plugin's own, written
+ * two functions up, so the pattern and the message are one fact.
+ * @param error - what an action rejected with.
+ * @returns whether the element had nothing to act on.
+ */
+function notDrawn(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /has no visible box in the page/u.test(message)
+}
+
+/**
  * What the page says about typing into the element a ref names.
  *
  * `accepts` is the answer; `why` is the page's own reason when it is no.
@@ -1845,30 +2034,395 @@ const PASTE_INSERTED = 'inserted'
  * The plain text a piece of markup says.
  *
  * A paste carries both halves, and the plain one is the fallback: an editor that
- * takes no paste at all gets it inserted as characters, and the readback compares
- * what the field holds against it. It is deliberately small rather than a parser
- * — strip the tags, keep where the block boundaries were, decode the handful of
- * entities that stand for a character — because the page is what renders the
- * markup and this only has to be legible text.
+ * takes no paste at all gets it inserted as characters, the clipboard's text
+ * format is what a caller who wrote only markup is given, and the readback
+ * compares what the field holds against it. It is deliberately small rather than
+ * a parser — drop what a reader cannot see (script, style, comments), keep where
+ * the block boundaries were, decode the entities that stand for a character —
+ * because the page is what renders the markup and this only has to be legible
+ * text.
+ *
+ * Entities are decoded in one order on purpose: `&amp;` last, so `&amp;lt;`
+ * becomes `&lt;` rather than `<`. Numeric references are decoded before the
+ * named ones for the same reason, and an out-of-range code point is dropped
+ * instead of throwing.
  * @param html - the markup the caller wrote.
  * @returns the text a person would read, with blocks on their own lines.
  */
-export function stripHtml(html: string): string {
+export function htmlToPlainText(html: string): string {
   return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, ' ')
+    .replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, ' ')
+    .replace(/<!--[\s\S]*?-->/gu, ' ')
     .replace(/<br\s*\/?>/giu, '\n')
-    .replace(/<\/(?:p|div|section|article|header|footer|blockquote|pre|li|tr|h[1-6])\s*>/giu, '\n')
+    .replace(
+      /<\/(?:p|div|section|article|header|footer|main|aside|nav|blockquote|pre|li|ul|ol|table|thead|tbody|tr|td|th|h[1-6]|figure|figcaption|dl|dt|dd)\s*>/giu,
+      '\n',
+    )
     .replace(/<[^>]*>/gu, '')
+    .replace(/&#x([0-9a-f]+);/giu, (_match, hex: string) => codePointText(hex, 16))
+    .replace(/&#(\d+);/gu, (_match, decimal: string) => codePointText(decimal, 10))
     .replace(/&nbsp;/giu, ' ')
+    .replace(/&quot;/giu, '"')
+    .replace(/&apos;/giu, "'")
     .replace(/&lt;/giu, '<')
     .replace(/&gt;/giu, '>')
-    .replace(/&quot;/giu, '"')
-    .replace(/&#0*39;/gu, "'")
     .replace(/&amp;/giu, '&')
     .replace(/[ \t\f\v]+/gu, ' ')
     .replace(/ *\n */gu, '\n')
     .replace(/\n{3,}/gu, '\n\n')
     .trim()
+}
+
+/**
+ * One numeric character reference as the character it names.
+ * @param digits - the digits of the reference, without its `&#` and `;`.
+ * @param radix - 16 for `&#x…;`, 10 for `&#…;`.
+ * @returns the character, or an empty string for a code point that is not one.
+ */
+function codePointText(digits: string, radix: 10 | 16): string {
+  const decoded = Number.parseInt(digits, radix)
+  if (!Number.isFinite(decoded) || decoded < 0 || decoded > 0x10_ffff) return ''
+  return String.fromCodePoint(decoded)
+}
+
+/**
+ * The in-page call that writes a form control's value the way its framework expects.
+ *
+ * A React- or Vue-controlled `<input>`/`<textarea>` keeps the authoritative text
+ * in its own model and re-renders the DOM from it. Characters typed into the
+ * element are therefore removed on the next render, and — worse — React's
+ * `onChange` is not called for them at all, because React installs its own
+ * `value` property on the instance and compares what it reads against the value
+ * it last rendered.
+ *
+ * Writing through the *prototype's* `value` setter is the way past both: it sets
+ * the DOM value without touching React's tracker, so the `input` event that
+ * follows is seen as a change and the model updates from it. The element's own
+ * window supplies the prototype, which is what makes this work inside a
+ * same-origin frame; `new view.Event(...)` is dispatched on that same document.
+ *
+ * `clear: false` appends to what the field holds, because that is what the
+ * caller asked for and a controlled field's DOM value is what a person saw.
+ * @returns the function to call on the element the caller named.
+ */
+export function setValueProbe(): string {
+  return `function (value, clear) {
+    const element = this.nodeType === 1 ? this : this.parentElement
+    if (element === null || element === undefined) return { kind: 'refused', why: 'not-a-field' }
+    const tag = String(element.tagName).toLowerCase()
+    if (tag !== 'input' && tag !== 'textarea') return { kind: 'refused', why: 'not-a-field', detail: tag }
+    if (tag === 'input') {
+      const type = String(element.getAttribute('type') || 'text').toLowerCase()
+      const notText = ['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image']
+      if (notText.indexOf(type) !== -1) return { kind: 'refused', why: 'not-text-input', detail: type }
+    }
+    if (element.disabled === true) return { kind: 'refused', why: 'disabled' }
+    if (element.readOnly === true) return { kind: 'refused', why: 'readonly' }
+    const doc = element.ownerDocument
+    const view = doc === null ? null : doc.defaultView
+    if (view === null || view === undefined) return { kind: 'refused', why: 'no-window' }
+    const proto = tag === 'input' ? view.HTMLInputElement.prototype : view.HTMLTextAreaElement.prototype
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value')
+    if (descriptor === undefined || typeof descriptor.set !== 'function') {
+      return { kind: 'refused', why: 'no-setter' }
+    }
+    const next = clear === true ? String(value) : String(element.value) + String(value)
+    try {
+      descriptor.set.call(element, next)
+    } catch (error) {
+      return { kind: 'refused', why: 'setter-threw', detail: String(error && error.message ? error.message : error) }
+    }
+    element.dispatchEvent(new view.Event('input', { bubbles: true }))
+    element.dispatchEvent(new view.Event('change', { bubbles: true }))
+    return { kind: 'set', value: next }
+  }`
+}
+
+/** What the page said about one {@link setValueProbe} call. */
+export type SetValueAnswer =
+  | { readonly kind: 'set'; readonly value: string }
+  | { readonly kind: 'refused'; readonly why: string; readonly detail?: string }
+
+/**
+ * Read what the page answered about a value it was asked to set.
+ * @param value - the value the page returned.
+ * @returns the answer, with an unreadable one reported as a refusal.
+ */
+export function readSetValue(value: unknown): SetValueAnswer {
+  if (typeof value !== 'object' || value === null) return { kind: 'refused', why: 'no-answer' }
+  const said = value as Record<string, unknown>
+  if (said['kind'] === 'set') {
+    return { kind: 'set', value: typeof said['value'] === 'string' ? said['value'] : '' }
+  }
+  if (said['kind'] !== 'refused') return { kind: 'refused', why: 'no-answer' }
+  return {
+    kind: 'refused',
+    why: typeof said['why'] === 'string' ? said['why'] : 'no-answer',
+    ...typeof said['detail'] === 'string' ? { detail: said['detail'] } : {},
+  }
+}
+
+/**
+ * Whether a write left the field exactly as it was, so a paste should be tried.
+ *
+ * Only a typed write is retried, and only when there were characters to lose: a
+ * paste is already the fallback, `set` writes the value itself, and a call that
+ * pressed a key with no text has no text to rescue. `unchanged` is the shape this
+ * exists for — the field still holds what it held, which means the characters
+ * reached the DOM and were taken out again. `empty` is deliberately not here:
+ * an empty field is the paste/drop case the readback already explains, and
+ * re-running the same text as a paste would usually produce the same nothing.
+ * @param report - what the attempt reported.
+ * @param value - the characters the attempt inserted.
+ * @param mode - the mode the caller asked for, `undefined` when it asked for none.
+ * @returns whether to retry the same write as a paste.
+ */
+function fallsBackToPaste(report: ActionReport, value: string, mode: TypingMode | undefined): boolean {
+  if (value === '') return false
+  if (mode !== undefined && mode !== 'type') return false
+  return report.readback?.unchanged === true
+}
+
+/**
+ * The refusal for a value the page would not set, in the page's own terms.
+ *
+ * Each reason names the element and what the caller can do instead, because the
+ * caller reached for `mode: "set"` precisely because the other two modes had
+ * already failed on that element.
+ * @param target - the element the call named.
+ * @param said - what the page said about writing it.
+ * @returns the error to throw.
+ */
+function setValueRefusal(
+  target: { readonly role: string; readonly name: string },
+  said: { readonly why: string; readonly detail?: string },
+): Error {
+  const name = elementName(target)
+  const asked = said.detail === undefined ? '' : ` (${said.detail})`
+  switch (said.why) {
+    case 'not-a-field':
+      return new Error(
+        `dsh-browser: ${name} is not an <input> or a <textarea>${asked}, so mode: "set" has no value `
+        + 'to write; use mode: "paste" for a rich-text editor, or mode: "type" to type into it',
+      )
+    case 'not-text-input':
+      return new Error(
+        `dsh-browser: ${name} is an <input type="${said.detail ?? ''}">, whose value is not the text a `
+        + 'person sees, so mode: "set" would change the wrong thing; use browser_click for a checkbox, '
+        + 'radio, or file input, or name the text field itself',
+      )
+    case 'disabled':
+      return new Error(
+        `dsh-browser: ${name} is disabled, so the page would ignore a new value and nothing was set; `
+        + 'wait for the page to enable it, or take a new snapshot and set an element that can take one',
+      )
+    case 'readonly':
+      return new Error(
+        `dsh-browser: ${name} is read-only, so the page would not take a new value and nothing was set; `
+        + 'the page has to make it editable first',
+      )
+    case 'no-setter':
+      return new Error(
+        `dsh-browser: the page did not give ${name} a native value setter, so mode: "set" cannot write `
+        + 'it; use mode: "paste" or mode: "type" instead',
+      )
+    case 'setter-threw':
+      return new Error(
+        `dsh-browser: the page refused the value written to ${name}`
+        + `${said.detail === undefined ? '' : `: ${said.detail}`}; nothing was set, so check the value `
+        + 'against what the field accepts',
+      )
+    default:
+      return new Error(
+        `dsh-browser: the page did not say whether it took the value for ${name}; nothing was set, so `
+        + 'take a new snapshot and try again',
+      )
+  }
+}
+
+/**
+ * The reading half both upload probes share: the page's images and its editable.
+ *
+ * Images are collected from the document, its open shadow roots, and its
+ * same-origin frames, because that is the scope the plugin's selectors already
+ * reach. The editable is the element the call named when it can hold text, and
+ * otherwise whatever has the focus: a file input has no text, so the editor an
+ * upload was dropped into is the focused one on that page.
+ *
+ * Emitted as source because each probe is a string that runs in the page; `this`
+ * is the element the call named, or `null` for a call that named none.
+ */
+const UPLOAD_PAGE_READ_JS = `const scope = this !== null && this !== undefined && this.nodeType === 1 ? this : null
+    const doc = scope === null ? globalThis.document : scope.ownerDocument
+    const collectImages = (root, out) => {
+      let images = []
+      try { images = Array.from(root.querySelectorAll('img')) } catch { images = [] }
+      for (const image of images) out.push(String(image.currentSrc || image.src || ''))
+      let elements = []
+      try { elements = Array.from(root.querySelectorAll('*')) } catch { elements = [] }
+      for (const element of elements) {
+        if (element.shadowRoot !== null && element.shadowRoot !== undefined) collectImages(element.shadowRoot, out)
+      }
+    }
+    const readImages = () => {
+      const out = []
+      collectImages(doc, out)
+      let frames = []
+      try { frames = Array.from(doc.querySelectorAll('iframe, frame')) } catch { frames = [] }
+      for (const frame of frames) {
+        let inner = null
+        try { inner = frame.contentDocument } catch { inner = null }
+        if (inner !== null) collectImages(inner, out)
+      }
+      return out
+    }
+    const editableOf = (node) => {
+      if (node === null || node === undefined || node.nodeType !== 1) return null
+      const tag = String(node.tagName).toLowerCase()
+      if (tag === 'textarea') return { node: node, kind: 'value' }
+      if (tag === 'input') {
+        const type = String(node.getAttribute('type') || 'text').toLowerCase()
+        const notText = ['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image']
+        return notText.indexOf(type) === -1 ? { node: node, kind: 'value' } : null
+      }
+      if (node.isContentEditable === true) return { node: node, kind: 'text' }
+      return null
+    }
+    const readText = () => {
+      const named = scope === null ? null : editableOf(scope)
+      const active = editableOf(deepActive(doc.activeElement))
+      const pick = named !== null ? named : active
+      if (pick === null) return null
+      return pick.kind === 'value' ? String(pick.node.value) : String(pick.node.textContent || '')
+    }`
+
+/**
+ * The in-page question "what does the page show right now", for an upload.
+ *
+ * Asked once before the files go in, and its answer is the baseline the poll
+ * compares against: an image that was already there is not a result of this
+ * upload, and text that already said "uploading" says nothing about it.
+ * @returns the function to call on the element the call named, or with `null`.
+ */
+export function uploadReadingProbe(): string {
+  return `function () {
+    ${DEEP_ACTIVE_JS}
+    ${UPLOAD_PAGE_READ_JS}
+    return { images: readImages(), text: readText() }
+  }`
+}
+
+/**
+ * The in-page question "has the page finished turning this upload into a URL".
+ *
+ * The poll runs in the page rather than in the host for two reasons: a round trip
+ * per tick would cost more than the observation is worth, and the page's own
+ * clock is the one the budget is written in. It answers early — the moment a new
+ * image stops being a `blob:`/`data:` URL, or the editable's text changes into
+ * something other than an upload placeholder — and gives up at the deadline with
+ * what it saw, because a page that never converges is a fact to report rather
+ * than a failure to raise.
+ *
+ * The placeholder test is deliberately generic: `uploading` in any case, and a
+ * `blob:` fragment, are the two shapes a page uses while it is still working.
+ * One that was already in the baseline is not this upload's, so it does not hold
+ * the poll open.
+ * @param budget - how long the caller asked to watch, in milliseconds.
+ * @returns the function to call on the element the call named, or with `null`.
+ */
+export function uploadSettleProbe(): string {
+  return `async function (budgetMs, baseline) {
+    ${DEEP_ACTIVE_JS}
+    ${UPLOAD_PAGE_READ_JS}
+    const started = baseline !== null && baseline !== undefined && Array.isArray(baseline.images) ? baseline.images : []
+    const startText = baseline !== null && baseline !== undefined && typeof baseline.text === 'string' ? baseline.text : null
+    const startPlaceholder = startText !== null && /uploading|blob:/iu.test(startText)
+    const temporary = (src) => /^(blob|data):/iu.test(src)
+    const fresh = () => readImages().filter((src) => started.indexOf(src) === -1)
+    const deadline = Date.now() + Math.max(0, Number(budgetMs) || 0)
+    for (;;) {
+      const images = fresh()
+      const text = readText()
+      const imagesReady = images.length > 0 && images.every((src) => !temporary(src))
+      const stillUploading = text !== null && /uploading|blob:/iu.test(text) && !startPlaceholder
+      const textReady = text !== null && text !== startText && !stillUploading
+      if (imagesReady || textReady) return { settled: true, images: images, text: text }
+      if (Date.now() >= deadline) return { settled: false, images: images, text: text }
+      await new Promise((done) => setTimeout(done, ${String(UPLOAD_SETTLE_POLL_MS)}))
+    }
+  }`
+}
+
+/** What a page showed before an upload: its images and the text that matters. */
+export interface UploadBaseline {
+  /** Every image URL on the page, in the order it was read. */
+  readonly images: readonly string[]
+  /** What the editor the upload is about held, when there was one. */
+  readonly text?: string
+}
+
+/** Most image URLs a baseline keeps, so a gallery cannot turn into a payload. */
+const SETTLE_BASELINE_MAX = 500
+
+/**
+ * Read what the page said before an upload, trusting none of it.
+ * @param value - the value the reading probe returned.
+ * @returns the baseline, or `undefined` when the page answered nothing usable.
+ */
+export function readUploadBaseline(value: unknown): UploadBaseline | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const said = value as { images?: unknown; text?: unknown }
+  const images: string[] = []
+  if (Array.isArray(said.images)) {
+    for (const entry of said.images) {
+      if (typeof entry !== 'string') continue
+      images.push(entry)
+      if (images.length >= SETTLE_BASELINE_MAX) break
+    }
+  }
+  return { images, ...typeof said.text === 'string' ? { text: said.text } : {} }
+}
+
+/**
+ * Read what the page said after an upload, cutting it to a result's size.
+ *
+ * Every string here is page data: a `data:` URL can be megabytes, an image can
+ * be counted a thousand times, and the changed text can be a whole document.
+ * The caps are applied on this side regardless of what the page was asked for,
+ * because a page is not the authority on how long a tool result may be.
+ * @param value - the value the settle probe returned.
+ * @param baseline - what the page held before, for "did the text change".
+ * @returns the summary, or `undefined` when the page answered nothing usable.
+ */
+export function readUploadSettle(value: unknown, baseline: UploadBaseline): UploadSettle | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const said = value as { settled?: unknown; images?: unknown; text?: unknown }
+  const images: string[] = []
+  if (Array.isArray(said.images)) {
+    for (const entry of said.images) {
+      if (typeof entry !== 'string' || entry === '') continue
+      images.push(clipSettleText(entry, SETTLE_URL_MAX))
+      if (images.length >= SETTLE_IMAGES_MAX) break
+    }
+  }
+  const before = baseline.text ?? null
+  const after = typeof said.text === 'string' ? said.text : null
+  return {
+    settled: said.settled === true,
+    ...images.length === 0 ? {} : { images },
+    ...after === null || after === before ? {} : { textChanged: clipSettleText(after, SETTLE_TEXT_MAX) },
+  }
+}
+
+/**
+ * One string from the page, on one line and no longer than `max`.
+ * @param value - what the page said.
+ * @param max - how many characters to keep.
+ * @returns the clipped string.
+ */
+function clipSettleText(value: string, max: number): string {
+  const squashed = value.replace(/\s+/gu, ' ').trim()
+  return squashed.length <= max ? squashed : `${squashed.slice(0, max)}…`
 }
 
 /**
@@ -2084,6 +2638,91 @@ function visibilityProbe(): string {
     if (style.display === 'none' || style.visibility === 'hidden') return false
     return true
   }`
+}
+
+/**
+ * The in-page question "is this element drawn at all".
+ *
+ * The same shape as {@link visibilityProbe}, answering the opposite way, and
+ * deliberately stricter: a wait for something to disappear has to see every way
+ * a page hides it, including the ones a person would notice and the box does
+ * not. `opacity: 0` still has a box and still takes a press, which is why the
+ * action path must not treat it as invisible — but a caller waiting for a
+ * loading veil to *be gone* means what it sees, so this probe counts it. The
+ * walk up the ancestors is what catches an ancestor's `visibility`/`opacity`/
+ * `display`, and it crosses an open shadow root through its host because the
+ * parent of a shadow child is not an element.
+ *
+ * The `hidden` attribute is checked as the page stating the element is hidden,
+ * even if a stylesheet overrides its default `display: none`; the attribute is
+ * what the page said, and a caller waiting on it means that.
+ * @returns the function to call on the element the wait is about.
+ */
+function hiddenProbe(): string {
+  return `function () {
+    const element = this.nodeType === 1 ? this : this.parentElement
+    if (element === null || typeof element.getBoundingClientRect !== 'function') return false
+    const box = element.getBoundingClientRect()
+    if (box.width === 0 || box.height === 0) return false
+    const view = element.ownerDocument.defaultView
+    if (view === null || typeof view.getComputedStyle !== 'function') return true
+    let node = element
+    for (let hop = 0; node !== null && hop < 64; hop += 1) {
+      if (node.hidden === true) return false
+      const style = view.getComputedStyle(node)
+      if (style.display === 'none') return false
+      if (style.visibility === 'hidden' || style.visibility === 'collapse') return false
+      if (style.opacity !== '' && Number(style.opacity) === 0) return false
+      const parent = node.parentElement
+      const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null
+      node = parent !== null ? parent : (root !== null && root.host !== undefined ? root.host : null)
+    }
+    return true
+  }`
+}
+
+/**
+ * The in-page question "what does this element's attribute say".
+ *
+ * `getAttribute` is the faithful answer to "what is written on the element":
+ * an `<img src>` that a page set to a `blob:` URL reads as `blob:…` rather than
+ * as the absolute URL a `.src` property would resolve to, which is exactly what
+ * a caller matching `^(blob:|data:)` means. `value` is the one attribute whose
+ * markup is an initial value rather than the live one — a field the page filled
+ * by script has no attribute at all — so that name falls back to the property.
+ * Every other name answers only what the markup says, and a missing attribute
+ * answers `null`, which no pattern treats as a match.
+ * @param name - the attribute to read.
+ * @returns the function to call on the element the wait is about.
+ */
+function attributeProbe(name: string): string {
+  return `function () {
+    const element = this.nodeType === 1 ? this : this.parentElement
+    if (element === null || typeof element.getAttribute !== 'function') return null
+    const value = element.getAttribute(${JSON.stringify(name)})
+    if (value !== null) return value
+    if (${JSON.stringify(name)} === 'value' && typeof element.value === 'string') return element.value
+    return null
+  }`
+}
+
+/**
+ * Whether one attribute value is what a wait asked for.
+ *
+ * A missing attribute satisfies nothing, `notPattern` included: `null` is the
+ * page saying there is no such attribute, not a value that failed to match, and
+ * `<img src>` before the page sets one would otherwise pass "no longer a
+ * `blob:` URL" while there is no image at all. With neither rule given, having
+ * the attribute is the whole condition.
+ * @param value - what `getAttribute` answered, `null` when there is none.
+ * @param condition - the attribute the caller waited for.
+ * @returns whether the value satisfies every rule the condition states.
+ */
+function attributeHolds(value: string | null, condition: AttributeCondition): boolean {
+  if (value === null) return false
+  if (condition.pattern !== undefined && !condition.pattern.test(value)) return false
+  if (condition.notPattern !== undefined && condition.notPattern.test(value)) return false
+  return true
 }
 
 /**
@@ -2364,12 +3003,34 @@ function boundingBoxOf(quad: readonly number[] | undefined): Box | undefined {
 export interface Screenshot {
   /** Encoded JPEG bytes. */
   readonly jpeg: Buffer
-  /** Page width at capture time, in CSS pixels. */
+  /**
+   * Page width at capture time, in whole CSS pixels.
+   *
+   * Whole, not fractional: a display scaled 125% reports a visual viewport like
+   * `1236.6667` CSS pixels, and the stated size is part of a tool result whose
+   * schema declares integers — so the fraction made the whole capture fail
+   * validation (measured 2026-12-10 at 125% and 150% Windows scaling). An image
+   * has a whole number of pixels anyway, so rounding is the true value.
+   */
   readonly width: number
-  /** Page height at capture time, in CSS pixels. */
+  /** Page height at capture time, in whole CSS pixels. */
   readonly height: number
   /** The element captured, when the caller named one. */
   readonly element?: ElementRef
+}
+
+/**
+ * One length in whole, non-negative pixels.
+ *
+ * Anything that reaches an output schema declaring an `integer` has to come out
+ * of here: `clientWidth` on a scaled display is a fraction, and a value that is
+ * not a number at all is reported as zero rather than as `NaN`, which no schema
+ * and no image can hold.
+ * @param value - a length the page or the protocol reported.
+ * @returns the value rounded to a whole pixel, never below zero.
+ */
+function wholePixels(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0
 }
 
 /** A rectangle in the page's own CSS pixels, which is what a capture clip takes. */
@@ -3332,8 +3993,8 @@ export class SessionBrowser implements SessionParticipant {
       const jpeg = await this.capture(cdp, box)
       return {
         jpeg,
-        width: box.width,
-        height: box.height,
+        width: wholePixels(box.width),
+        height: wholePixels(box.height),
         element: { role: found.role, name: found.name },
       }
     }
@@ -3348,11 +4009,15 @@ export class SessionBrowser implements SessionParticipant {
         width: Math.max(1, Math.ceil(metrics.cssContentSize?.width ?? 0)),
         height: Math.max(1, Math.ceil(metrics.cssContentSize?.height ?? 0)),
       }
-      return { jpeg: await this.capture(cdp, size), width: size.width, height: size.height }
+      return {
+        jpeg: await this.capture(cdp, size),
+        width: wholePixels(size.width),
+        height: wholePixels(size.height),
+      }
     }
     const view = {
-      width: metrics.cssVisualViewport?.clientWidth ?? 0,
-      height: metrics.cssVisualViewport?.clientHeight ?? 0,
+      width: wholePixels(metrics.cssVisualViewport?.clientWidth ?? 0),
+      height: wholePixels(metrics.cssVisualViewport?.clientHeight ?? 0),
     }
     const captured = await cdp.send('Page.captureScreenshot', {
       format: 'jpeg',
@@ -3451,6 +4116,8 @@ export class SessionBrowser implements SessionParticipant {
       let element: ElementRef | undefined
       let matches: number | undefined
       let disabled: number | undefined
+      let visible: number | undefined
+      let attributeValue: string | undefined
       if (condition.timeMs !== undefined) {
         await sleep(Math.min(condition.timeMs, options.timeoutMs))
         matched = true
@@ -3460,6 +4127,8 @@ export class SessionBrowser implements SessionParticipant {
           const answered = await this.conditionHolds(condition)
           matches = answered.matches
           disabled = answered.disabled
+          visible = answered.visible
+          attributeValue = answered.attributeValue
           if (answered.held) {
             matched = true
             element = answered.element
@@ -3485,6 +4154,13 @@ export class SessionBrowser implements SessionParticipant {
         // Only when it did not hold: with the wait over, the count is what says
         // the element the caller waited for is there and merely unusable.
         ...matched || disabled === undefined || disabled === 0 ? {} : { disabled },
+        // Same shape for a hidden wait: the count is what says the element is
+        // there and something is still drawing it.
+        ...matched || visible === undefined || visible === 0 ? {} : { visible },
+        // The attribute is reported on both outcomes: the value is the answer,
+        // and a timeout without it sends the caller to the element when the
+        // attribute was the fact being waited for.
+        ...attributeValue === undefined ? {} : { attributeValue },
         ...changes.length === 0 ? {} : { changes },
         ...omitted === 0 ? {} : { changesOmitted: omitted },
       }
@@ -3493,15 +4169,27 @@ export class SessionBrowser implements SessionParticipant {
 
   /**
    * Whether a wait's condition holds right now.
-   * @param condition - an element to appear or to become one that can be acted
-   * on, or an address to contain something.
-   * @returns whether it holds, the element that satisfied it, how many did, and
-   * how many of those the page says are disabled.
+   *
+   * The states are asked in one order on purpose: an address first (it needs no
+   * tree), then the element's own states, then the plain "is it there". Each
+   * element state reports the count alongside its answer, because a timeout has
+   * to say whether the page still has the element and merely keeps showing it.
+   * @param condition - an element to appear, go away, stop being drawn, or change
+   * one attribute, an address to contain something, or a length of time.
+   * @returns whether it holds, the element that satisfied it, how many matched,
+   * how many of those are disabled or still drawn, and the attribute's value.
    * @throws {Error} when the page refuses a selector.
    */
   private async conditionHolds(
     condition: WaitCondition,
-  ): Promise<{ held: boolean; element?: ElementRef; matches?: number; disabled?: number }> {
+  ): Promise<{
+    held: boolean
+    element?: ElementRef
+    matches?: number
+    disabled?: number
+    visible?: number
+    attributeValue?: string
+  }> {
     if (condition.url !== undefined) {
       const url = this.requirePage().url()
       return { held: url.toLowerCase().includes(condition.url.toLowerCase()) }
@@ -3509,7 +4197,45 @@ export class SessionBrowser implements SessionParticipant {
     // A condition with neither an address nor a locator is a fixed wait, which
     // the caller never reaches here.
     if (condition.locator === undefined) return { held: true }
-    const candidates = await this.locate(condition.locator)
+    const locator = condition.locator
+    const candidates = await this.locate(locator)
+    // "Gone" is a fact about the list, not about an element: with an index it
+    // means the list no longer reaches that position, which is the same answer
+    // as "the element that used to be there is not".
+    if (condition.absent === true) {
+      const still = locator.index === undefined
+        ? candidates[0]
+        : indexedCandidate(candidates, locator)
+      return {
+        held: still === undefined,
+        matches: candidates.length,
+        ...still === undefined ? {} : { element: { role: still.role, name: still.name } },
+      }
+    }
+    if (condition.hidden === true) return await this.hiddenState(locator, candidates)
+    if (condition.attribute !== undefined) {
+      return await this.attributeState(condition.attribute, locator, candidates)
+    }
+    // An index narrows "a match" to the one element the caller named: the
+    // others being on the page says nothing about it. `matches` still reports
+    // the whole list, so a timeout can say how many the page had instead of
+    // only that the one asked for is missing.
+    if (locator.index !== undefined) {
+      const picked = indexedCandidate(candidates, locator)
+      const answered = picked === undefined
+        ? {}
+        : { element: { role: picked.role, name: picked.name } }
+      if (condition.enabled !== true) {
+        return { held: picked !== undefined, matches: candidates.length, ...answered }
+      }
+      if (picked === undefined) return { held: false, matches: candidates.length }
+      const refused = await refusesPress(this.cdpSession(), picked.backendNodeId)
+      return {
+        held: !refused,
+        matches: candidates.length,
+        ...refused ? { disabled: 1 } : answered,
+      }
+    }
     if (condition.enabled !== true) {
       const first = candidates[0]
       return {
@@ -3539,6 +4265,98 @@ export class SessionBrowser implements SessionParticipant {
       held: false,
       matches: candidates.length,
       ...disabled === 0 ? {} : { disabled },
+    }
+  }
+
+  /**
+   * Whether every element a locator names has stopped being drawn.
+   *
+   * With an index only the element at that position is asked about, and a
+   * position the list no longer has answers "hidden" the same way a removed
+   * element does. Without one, the condition is over when *no* candidate is
+   * visible — the page still holding the element in the DOM is exactly the case
+   * this condition exists for, so the match count says nothing on its own.
+   * Only the page answering "it is not drawn" counts as hidden: an answer that
+   * never arrived (a node replaced between the tree read and the question) is
+   * asked again on the next poll, because reporting an element hidden while it
+   * is on screen is the more expensive mistake.
+   * @param locator - the element the caller named.
+   * @param candidates - what the locator matched this time.
+   * @returns whether none of them is drawn, how many matched, and how many are drawn.
+   */
+  private async hiddenState(
+    locator: Locator,
+    candidates: readonly Located[],
+  ): Promise<{ held: boolean; element?: ElementRef; matches?: number; visible?: number }> {
+    const picked = locator.index === undefined ? undefined : indexedCandidate(candidates, locator)
+    const targets: readonly Located[] = locator.index === undefined
+      ? candidates
+      : picked === undefined ? [] : [picked]
+    if (targets.length === 0) return { held: true, matches: candidates.length }
+    const cdp = this.cdpSession()
+    let visible = 0
+    let firstVisible: Located | undefined
+    for (const candidate of targets) {
+      // `false` is the page saying it is not drawn; `true` and no answer at all
+      // both keep the wait going.
+      if (await this.askElement(cdp, candidate, hiddenProbe()) === false) continue
+      visible += 1
+      firstVisible ??= candidate
+    }
+    return {
+      held: visible === 0,
+      matches: candidates.length,
+      ...firstVisible === undefined ? {} : {
+        visible,
+        element: { role: firstVisible.role, name: firstVisible.name },
+      },
+    }
+  }
+
+  /**
+   * Whether one attribute of the element a locator names is in the asked-for shape.
+   *
+   * Several matches without an index are treated the way `enabled` treats them:
+   * the condition is satisfied when *one* of them satisfies it, and the one that
+   * did is reported. That is the only reading that fits a wait — "some control
+   * with this name now says https" — and it is why a timeout carries the count
+   * and the first value read, so the caller can see what the page actually had.
+   * @param condition - the attribute name and the rules its value must satisfy.
+   * @param locator - the element the caller named.
+   * @param candidates - what the locator matched this time.
+   * @returns whether it holds, the element that satisfied it, how many matched,
+   * and the first attribute value the page reported.
+   */
+  private async attributeState(
+    condition: AttributeCondition,
+    locator: Locator,
+    candidates: readonly Located[],
+  ): Promise<{ held: boolean; element?: ElementRef; matches?: number; attributeValue?: string }> {
+    const picked = locator.index === undefined ? undefined : indexedCandidate(candidates, locator)
+    if (locator.index !== undefined && picked === undefined) {
+      return { held: false, matches: candidates.length }
+    }
+    const targets: readonly Located[] = locator.index === undefined
+      ? candidates
+      : picked === undefined ? [] : [picked]
+    const cdp = this.cdpSession()
+    let first: { readonly candidate: Located; readonly value: string | null } | undefined
+    for (const candidate of targets) {
+      const said = await this.askElement(cdp, candidate, attributeProbe(condition.name))
+      const value = typeof said === 'string' ? said : null
+      if (first === undefined) first = { candidate, value }
+      if (!attributeHolds(value, condition)) continue
+      return {
+        held: true,
+        matches: candidates.length,
+        element: { role: candidate.role, name: candidate.name },
+        ...value === null ? {} : { attributeValue: value },
+      }
+    }
+    return {
+      held: false,
+      matches: candidates.length,
+      ...first === undefined || first.value === null ? {} : { attributeValue: first.value },
     }
   }
 
@@ -3589,8 +4407,17 @@ export class SessionBrowser implements SessionParticipant {
       ...shared,
       ...boxes === undefined ? {} : { boxes },
     })
+    // A query nobody answered is the second shape of the same dead end a click
+    // hits: the words are in the markup and not in the tree, because the element
+    // that says them is hidden until something is hovered. The sentence is added
+    // to the text the snapshot returns (and so to the file when it is written
+    // out) rather than to the tool's framing, because it is a fact about the page.
+    const hidden = options.find !== undefined && snapshot.matched === 0
+      ? hiddenNote(await this.hiddenMatches(hiddenQueryOfFind(options.find)))
+      : ''
+    const text = hidden === '' ? snapshot.text : `${snapshot.text}\n\n${hidden}`
     const metrics = await cdp.send('Page.getLayoutMetrics')
-    return { ...snapshot, info: pageInfoFromMetrics(metrics) }
+    return { ...snapshot, text, info: pageInfoFromMetrics(metrics) }
   }
 
   /**
@@ -3724,13 +4551,176 @@ export class SessionBrowser implements SessionParticipant {
           ...options.force === undefined ? {} : { force: options.force },
           ...options.button === undefined ? {} : { button: options.button },
           ...options.double === undefined ? {} : { double: options.double },
-        }))
+        }), { hiddenNote: true })
       return await this.settle(before, {
         element: { role: resolved.role, name: resolved.name },
         recovered,
         ...result.obstructed === undefined ? {} : { obstructed: result.obstructed },
       }, result.watch)
     })
+  }
+
+  /**
+   * Move the pointer over an element, or onto a point, without pressing anything.
+   *
+   * This is the gesture that is not a click. Pages open hover-only menus, side
+   * tool buttons and tooltips on `mouseover`, and nothing else the plugin offers
+   * can reach them: `element.click()` is not this gesture, and a press where the
+   * menu is about to appear lands on whatever was there before it opened.
+   *
+   * The element path shares everything a click does before the press — resolve,
+   * scroll into view, ask the page where the centre is and what sits there, and
+   * settle afterwards — because a pointer that would land on an overlay does not
+   * hover the element any more than a press would press it. What it does not do
+   * is send `mousePressed` or `mouseReleased`: a hover that clicked would open
+   * the menu and immediately choose from it.
+   * @param target - a ref from a snapshot, a locator to resolve now, or
+   * `undefined` when `options.at` names the point.
+   * @param options - `at` is a viewport point in CSS pixels; `force` moves the
+   * pointer even when the page says something else is over the element; `dialog`
+   * answers a dialog the hover opens.
+   * @returns the element the pointer was moved over (when it named one), where
+   * the page ended up, and what changed.
+   * @throws {Error} when neither an element nor a point was named, both were,
+   * the point is outside the viewport, the element has no box, or (without
+   * `force`) something else would receive the pointer.
+   */
+  async hover(
+    target: ElementTarget | undefined,
+    options: {
+      at?: { readonly x: number; readonly y: number }
+      force?: boolean
+      dialog?: DialogPolicy
+    } = {},
+  ): Promise<ActionReport> {
+    if (target === undefined && options.at === undefined) {
+      throw new Error('dsh-browser: a hover needs an element to move the pointer onto, or a point')
+    }
+    if (target !== undefined && options.at !== undefined) {
+      throw new Error(
+        'dsh-browser: a hover was given both an element and a point; an element is resolved at the '
+        + 'moment of the call and a point is already a place, so pass exactly one of them',
+      )
+    }
+    return await this.underPolicy(options.dialog, async () => {
+      await this.ensure()
+      const started = this.page
+      const before = await this.stateOf(started)
+      const cdp = this.cdpSession()
+      if (options.at !== undefined) {
+        const point = await this.viewportPoint(cdp, options.at)
+        // Reported before the event for the same reason a click's is: the pane
+        // draws where the pointer went, and that is the point the page was sent.
+        await this.announce('hover', point, cdp, started)
+        const watch = await this.armSettle(cdp, started)
+        await dispatchInput(cdp, { type: 'mouse', action: 'move', x: point.x, y: point.y })
+        return await this.settle(before, {}, watch)
+      }
+      const wanted = target
+      if (wanted === undefined) {
+        // Unreachable: the guard above refuses a call that named neither, and
+        // the point path returned. Spelled out so the two ways to name a place
+        // stay two branches rather than one cast.
+        throw new Error('dsh-browser: a hover needs an element or a point')
+      }
+      const { target: resolved, recovered, result } = await this.actOn(
+        wanted,
+        async (found) => await this.hoverElement(cdp, started, found, {
+          ...options.force === undefined ? {} : { force: options.force },
+        }),
+        { hiddenNote: true },
+      )
+      return await this.settle(before, {
+        element: { role: resolved.role, name: resolved.name },
+        recovered,
+        ...result.obstructed === undefined ? {} : { obstructed: result.obstructed },
+      }, result.watch)
+    })
+  }
+
+  /**
+   * Move the pointer onto the point the page reports for one element.
+   *
+   * The element half of `hover`, written the way `pressElement` is so the two
+   * cannot drift: the same point, the same questions asked before the event, the
+   * same observer armed before it. Two things differ. The event is a move, not a
+   * press. And a disabled control is not refused: a page drops the *events* on
+   * one, which is what makes a press pointless there, while a hover shows
+   * whatever its own styling shows — a tooltip or a greyed overlay is exactly
+   * what a caller hovers a disabled control to see.
+   * @param cdp - session attached to the active page.
+   * @param started - the page the hover is about, for a marker's own read.
+   * @param found - the element the target resolved to.
+   * @param options - `force` moves the pointer even when the page says something
+   * else would receive it.
+   * @returns where to read what the page did, and what the page said was over the point.
+   * @throws {Error} when the element has no box or is outside the viewport, or
+   * (without `force`) something else would receive the pointer.
+   */
+  private async hoverElement(
+    cdp: CDPSession,
+    started: Page | undefined,
+    found: RefTarget,
+    options: { force?: boolean } = {},
+  ): Promise<{ watch: SettleWatch; obstructed?: ElementRef }> {
+    const point = await this.pressPoint(cdp, found)
+    if (point.outside) {
+      throw new Error(
+        `dsh-browser: ${elementName(found)} is outside the viewport even after scrolling it into view, `
+        + 'so the pointer has nowhere to land; take a new snapshot and try again',
+      )
+    }
+    if (point.over !== undefined && options.force !== true) {
+      const handle = point.over.ref === undefined ? '' : ` [ref=${point.over.ref}]`
+      throw new Error(
+        `dsh-browser: the pointer would land on ${elementName(point.over)}${handle}, not `
+        + `${elementName(found)}; pass force: true to hover anyway, or take a new snapshot of what `
+        + 'is over it',
+      )
+    }
+    await this.announce('hover', point, cdp, started)
+    // Armed before the event, exactly as a press is: a menu that opens inside
+    // the `mouseover` handler has finished by the time the protocol call returns.
+    const watch = await this.armSettle(cdp, started)
+    await dispatchInput(cdp, { type: 'mouse', action: 'move', x: point.x, y: point.y })
+    return { watch, ...point.over === undefined ? {} : { obstructed: point.over } }
+  }
+
+  /**
+   * A caller's viewport point, checked against the page's own viewport.
+   *
+   * The coordinate form exists for what no element describes — a canvas, a
+   * drag handle drawn by an app — and it is in the space the page's own input is
+   * dispatched in, which is what a screenshot's viewport capture shows and what
+   * `browser_evaluate`'s `getBoundingClientRect` answers. A point outside it is
+   * refused rather than dispatched: the browser would deliver the event to
+   * nothing, and the caller would be left waiting for a hover that never
+   * happened.
+   * @param cdp - session attached to the active page.
+   * @param at - the point the caller named, in CSS pixels.
+   * @returns the same point, once it is known to be inside the viewport.
+   * @throws {Error} when the point is not a finite number or is outside the viewport.
+   */
+  private async viewportPoint(
+    cdp: CDPSession,
+    at: { readonly x: number; readonly y: number },
+  ): Promise<{ readonly x: number; readonly y: number }> {
+    if (!Number.isFinite(at.x) || !Number.isFinite(at.y)) {
+      throw new Error(
+        `dsh-browser: the point (${String(at.x)}, ${String(at.y)}) is not a pair of numbers, so the `
+        + 'pointer would be sent nowhere',
+      )
+    }
+    const size = await this.viewportSize(cdp)
+    if (at.x < 0 || at.y < 0 || at.x >= size.width || at.y >= size.height) {
+      throw new Error(
+        `dsh-browser: the point (${String(at.x)}, ${String(at.y)}) is outside the page's viewport of `
+        + `${String(Math.round(size.width))}x${String(Math.round(size.height))} CSS pixels, so the `
+        + 'pointer would land nowhere; x and y are viewport pixels — the space a snapshot\'s boxes are '
+        + 'in — not document coordinates',
+      )
+    }
+    return { x: at.x, y: at.y }
   }
 
   /**
@@ -3844,6 +4834,12 @@ export class SessionBrowser implements SessionParticipant {
    * there — measured 2026-12-10, where a second `mode: "paste"` into a rich-text
    * editor wiped the first paragraph and its uploaded picture — so the default is
    * `false` for `paste` and `true` otherwise. An explicit `clear` still wins.
+   *
+   * A typed write that comes back unchanged is retried once as a paste (see
+   * {@link fallsBackToPaste}): a controlled editor takes the characters out of
+   * the DOM again but commits a paste its own model parsed, so the retry is the
+   * one thing that still works there. The report says so, and a retry that
+   * changes nothing is an error rather than a second quiet success.
    * @param target - a ref from a snapshot of the current page, a locator to
    * resolve now, or `undefined` to leave the focus where it is.
    * @param value - the text to insert; empty inserts none.
@@ -3852,7 +4848,9 @@ export class SessionBrowser implements SessionParticipant {
    * (`html`, paste only), and how to answer a dialog either one opens.
    * @returns the element that was typed into, where the page ended up, and what changed.
    * @throws {Error} when the target names no element or several, when `html` is
-   * given without `mode: "paste"`, or the page says the text would not land in it.
+   * given without `mode: "paste"`, when `mode: "set"` names no element or an
+   * element that is not a text input, or when the page says the text would not
+   * land in it — including after the automatic paste retry.
    */
   async type(
     target: ElementTarget | undefined,
@@ -3871,87 +4869,184 @@ export class SessionBrowser implements SessionParticipant {
         + 'of a paste, so pass mode: "paste" or drop html',
       )
     }
+    if (options.mode === 'set' && target === undefined) {
+      throw new Error(
+        'dsh-browser: browser_type in mode "set" needs an element: a value is written into a named '
+        + '<input> or <textarea>, so pass a ref from browser_snapshot, or role+name, text, or selector',
+      )
+    }
     // The paste fallback and the readback compare against the text a person
     // would see: the caller's value when it wrote one, and the markup's own
     // words when it did not.
-    const plain = options.html === undefined || value !== '' ? value : stripHtml(options.html)
+    const plain = options.html === undefined || value !== '' ? value : htmlToPlainText(options.html)
     const shouldClear = options.clear ?? (options.mode !== 'paste')
     return await this.underPolicy(options.dialog, async () => {
-      await this.ensure()
-      const started = this.page
-      const before = await this.stateOf(started)
-      const cdp = this.cdpSession()
-      // The field is read before the old value is replaced and again once the
-      // page settles: a controlled editor can take the input and re-render the
-      // field from its own model, so only the two reads together tell a write
-      // that landed from one the page dropped. Held across both paths because a
-      // call that names no element still writes where the caret is.
-      let heldBefore: FieldReadback | null | undefined
-      /** The readback this call reports, read immediately after the page settled. */
-      const readbackOf = async (): Promise<ActionReadback | undefined> => plain === ''
-        ? undefined
-        : actionReadback(heldBefore, await this.readField(cdp), plain)
-      /**
-       * Write the text and press the key, watching the page from before either.
-       * @returns where to read what the page did about it.
-       */
-      const write = async (): Promise<SettleWatch> => {
-        // Watching starts before the text does: a field that reacts by rewriting
-        // itself — a filter redrawing its list — does it in the input event.
-        const watch = await this.armSettle(cdp, started)
-        if (value !== '' || options.html !== undefined) {
-          if (options.mode === 'paste') await this.pasteInto(cdp, plain, options.html)
-          else if (value !== '') await dispatchInput(cdp, { type: 'text', text: value })
-        }
-        if (options.key !== undefined) await dispatchInput(cdp, { type: 'key', key: options.key })
-        return watch
+      const plan = {
+        mode: options.mode,
+        plain,
+        clear: shouldClear,
+        ...options.html === undefined ? {} : { html: options.html },
+        ...options.key === undefined ? {} : { key: options.key },
       }
-      if (target === undefined) {
-        // Nothing is replaced on this path, so "before the write" is here.
-        if (plain !== '') heldBefore = await this.readField(cdp)
-        const report = await this.settle(before, {}, await write())
-        const readback = await readbackOf()
-        // A call that names no element is the one whose whole effect can be
-        // "the focus moved": the caller cannot see where a bare Shift+Tab
-        // sent it, and the next Enter lands wherever that was.
-        const focused = await this.readFocus()
-        const withFocus = focused === undefined ? report : { ...report, focused }
-        return readback === undefined ? withFocus : { ...withFocus, readback }
-      }
-      const { target: resolved, recovered, result } = await this.actOn(target, async (found) => {
-        await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: found.backendNodeId }).catch(() => {})
-        // The focus is not taken on trust: a control that cannot be focused —
-        // measured 2026-09-29, a disabled input — makes `DOM.focus` itself
-        // reject, which is a protocol failure the page has a reason for. The
-        // page is asked anyway, so the refusal names the element and the reason
-        // rather than the transport's framing of the call.
-        const refused = await cdp.send('DOM.focus', { backendNodeId: found.backendNodeId })
-          .then(() => undefined, (error: unknown) => error)
-        const answer = await this.assertTyped(cdp, found)
-        if (refused !== undefined && answer?.accepts !== false) {
-          throw new Error(
-            `dsh-browser: the page would not focus ${elementName(found)} (${protocolReason(refused)}); `
-            + 'nothing was typed, so take a new snapshot and check the element',
-          )
-        }
-        // The pane draws a marker on the field the text is going into, once the
-        // focus is really there and before a character is written. Read only for
-        // a listener: nothing about typing asks where the field is otherwise.
-        if (this.actionWatchers.size > 0) {
-          const centre = await this.centerOf(cdp, found)
-          if (centre !== undefined) await this.announce('type', centre, cdp, started)
-        }
-        if (plain !== '') heldBefore = await this.readField(cdp)
-        if (shouldClear) await this.clearFocused(cdp)
-        return await write()
-      })
-      const report = await this.settle(before, {
-        element: { role: resolved.role, name: resolved.name },
-        recovered,
-      }, result)
-      const readback = await readbackOf()
-      return readback === undefined ? report : { ...report, readback }
+      const first = await this.writeOnce(target, value, plan)
+      if (!fallsBackToPaste(first, value, options.mode)) return first
+      // The same write, as a paste, keeping every choice the caller made: the
+      // same target, the same text, the same clear, the same key afterwards.
+      const retried = await this.writeOnce(target, value, { ...plan, mode: 'paste' })
+      const said = retried.readback
+      if (said === undefined || !(said.unchanged || said.empty)) return { ...retried, fellBackTo: 'paste' }
+      throw new Error(
+        `dsh-browser: the field content did not change after typing (${String(said.beforeLength)} → `
+        + `${String(said.afterLength)} chars), and the automatic paste fallback did not change it `
+        + 'either; the page is probably a controlled or rich-text editor that keeps its own model — '
+        + 'mode: "set" writes an <input> or <textarea> through its own value setter, or switch the '
+        + 'page to a plain-text mode if it has one',
+      )
     })
+  }
+
+  /**
+   * One write attempt: the text, the key afterwards, and the readback.
+   *
+   * Split out of `type` so that the automatic paste retry is the same code and
+   * not a second implementation of it: everything here — the focus, the readiness
+   * question, the clear, the observer armed before the first character, the
+   * readback — is what both attempts do.
+   * @param target - the element to write into, or `undefined` for the focus.
+   * @param value - the text to insert.
+   * @param plan - how the text goes in, its plain form, whether to clear first,
+   * the markup half of a paste, and the key to press afterwards.
+   * @returns the report this attempt read.
+   * @throws {Error} when the target does not resolve, the page will not take the
+   * text, or `mode: "set"` meets an element that has no value to write.
+   */
+  private async writeOnce(
+    target: ElementTarget | undefined,
+    value: string,
+    plan: {
+      readonly mode: TypingMode | undefined
+      readonly plain: string
+      readonly clear: boolean
+      readonly html?: string
+      readonly key?: string
+    },
+  ): Promise<ActionReport> {
+    await this.ensure()
+    const started = this.page
+    const before = await this.stateOf(started)
+    const cdp = this.cdpSession()
+    // The field is read before the old value is replaced and again once the
+    // page settles: a controlled editor can take the input and re-render the
+    // field from its own model, so only the two reads together tell a write
+    // that landed from one the page dropped. Held across both paths because a
+    // call that names no element still writes where the caret is.
+    let heldBefore: FieldReadback | null | undefined
+    /** The readback this attempt reports, read immediately after the page settled. */
+    const readbackOf = async (): Promise<ActionReadback | undefined> => plan.plain === ''
+      ? undefined
+      : actionReadback(heldBefore, await this.readField(cdp), plan.plain)
+    /**
+     * Write the text and press the key, watching the page from before either.
+     * @returns where to read what the page did about it.
+     */
+    const write = async (): Promise<SettleWatch> => {
+      // Watching starts before the text does: a field that reacts by rewriting
+      // itself — a filter redrawing its list — does it in the input event.
+      const watch = await this.armSettle(cdp, started)
+      if (value !== '' || plan.html !== undefined) {
+        if (plan.mode === 'paste') await this.pasteInto(cdp, plan.plain, plan.html)
+        else if (value !== '') await dispatchInput(cdp, { type: 'text', text: value })
+      }
+      if (plan.key !== undefined) await dispatchInput(cdp, { type: 'key', key: plan.key })
+      return watch
+    }
+    if (target === undefined) {
+      // Nothing is replaced on this path, so "before the write" is here.
+      if (plan.plain !== '') heldBefore = await this.readField(cdp)
+      const report = await this.settle(before, {}, await write())
+      const readback = await readbackOf()
+      // A call that names no element is the one whose whole effect can be
+      // "the focus moved": the caller cannot see where a bare Shift+Tab
+      // sent it, and the next Enter lands wherever that was.
+      const focused = await this.readFocus()
+      const withFocus = focused === undefined ? report : { ...report, focused }
+      return readback === undefined ? withFocus : { ...withFocus, readback }
+    }
+    const { target: resolved, recovered, result } = await this.actOn(target, async (found) => {
+      await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: found.backendNodeId }).catch(() => {})
+      // The focus is not taken on trust: a control that cannot be focused —
+      // measured 2026-09-29, a disabled input — makes `DOM.focus` itself
+      // reject, which is a protocol failure the page has a reason for. The
+      // page is asked anyway, so the refusal names the element and the reason
+      // rather than the transport's framing of the call.
+      const refused = await cdp.send('DOM.focus', { backendNodeId: found.backendNodeId })
+        .then(() => undefined, (error: unknown) => error)
+      // `set` writes through the element's own value setter, so the question
+      // "would this control take typed characters" is not the one it asks; the
+      // probe answers for itself, and names the reason when it cannot.
+      const answer = plan.mode === 'set' ? undefined : await this.assertTyped(cdp, found)
+      if (refused !== undefined && answer?.accepts !== false && plan.mode !== 'set') {
+        throw new Error(
+          `dsh-browser: the page would not focus ${elementName(found)} (${protocolReason(refused)}); `
+          + 'nothing was typed, so take a new snapshot and check the element',
+        )
+      }
+      // The pane draws a marker on the field the text is going into, once the
+      // focus is really there and before a character is written. Read only for
+      // a listener: nothing about typing asks where the field is otherwise.
+      if (this.actionWatchers.size > 0) {
+        const centre = await this.centerOf(cdp, found)
+        if (centre !== undefined) await this.announce('type', centre, cdp, started)
+      }
+      if (plan.plain !== '') heldBefore = await this.readField(cdp)
+      if (plan.mode === 'set') {
+        return await this.setValue(cdp, found, value, plan.clear, plan.key, started)
+      }
+      if (plan.clear) await this.clearFocused(cdp)
+      return await write()
+    })
+    const report = await this.settle(before, {
+      element: { role: resolved.role, name: resolved.name },
+      recovered,
+    }, result)
+    const readback = await readbackOf()
+    return readback === undefined ? report : { ...report, readback }
+  }
+
+  /**
+   * Write a form control's value the way its framework expects.
+   *
+   * See {@link setValueProbe}: the write goes through the prototype's setter and
+   * dispatches `input`/`change`, which is what a React- or Vue-controlled field
+   * needs to hear. Nothing is typed, so nothing has to be focused for the text to
+   * land — but the caller's key is still pressed afterwards, because a search box
+   * whose Enter submits is the same gesture whichever way the text got there.
+   * @param cdp - session attached to the active page.
+   * @param found - the element the target resolved to.
+   * @param value - the text to write.
+   * @param clear - whether to replace what the field holds rather than append.
+   * @param key - the key to press afterwards, when the caller named one.
+   * @param started - the page the call began on, for the observer.
+   * @returns where to read what the page did about it.
+   * @throws {Error} when the element is not a text input or textarea, is
+   * disabled or read-only, or the page has no value setter for it.
+   */
+  private async setValue(
+    cdp: CDPSession,
+    found: RefTarget,
+    value: string,
+    clear: boolean,
+    key: string | undefined,
+    started: Page | undefined,
+  ): Promise<SettleWatch> {
+    // Armed before the write: the events are dispatched inside the same call,
+    // and a page that reacts to its own `input` has finished by the time it
+    // returns.
+    const watch = await this.armSettle(cdp, started)
+    const said = readSetValue(await this.callOnElement(cdp, found, setValueProbe(), [value, clear]))
+    if (said.kind !== 'set') throw setValueRefusal(found, said)
+    if (key !== undefined) await dispatchInput(cdp, { type: 'key', key })
+    return watch
   }
 
   /**
@@ -3976,14 +5071,22 @@ export class SessionBrowser implements SessionParticipant {
    * Paths are resolved and `stat`ed before the page is touched: a missing file is
    * one clear refusal, not an upload that half-ran. Relative paths are relative
    * to `baseDir`, which the tool layer sets to the session's workspace.
+   *
+   * `settleMs` asks a second, optional question after the files are in: did the
+   * page finish turning them into something final? An editor that inserts a
+   * preview immediately and replaces its `blob:` URL once the upload answers
+   * looks identical to one that uploaded nothing, and the summary this reports is
+   * the difference. Reaching the budget is reported as `settled: false` rather
+   * than raised, because "still uploading" is an answer.
    * @param files - local paths, absolute or relative to `options.baseDir`.
-   * @param options - the mode, the element, the chooser budget, the base
-   * directory, and how to answer a dialog.
+   * @param options - the mode, the element, the chooser budget, how long to watch
+   * the page settle, the base directory, and how to answer a dialog.
    * @returns which way the files went in, the files as the page sees them, and
    * the ordinary action report.
    * @throws {Error} when a file is missing or is not a regular file, when the
    * mode needs an element and none was named, when the element is not a usable
-   * file input or does not take that many files, or when no chooser opened.
+   * file input or does not take that many files, when no chooser opened, or when
+   * `settleMs` is not a whole number of milliseconds it accepts.
    */
   async upload(files: readonly string[], options: UploadOptions = {}): Promise<UploadReport> {
     const mode = options.mode ?? 'input'
@@ -3996,6 +5099,7 @@ export class SessionBrowser implements SessionParticipant {
       )
     }
     const timeoutMs = mode === 'chooser' ? chooserBudget(options.timeoutMs) : CHOOSER_TIMEOUT_MS
+    const settleMs = uploadSettleBudget(options.settleMs)
     // Only a paste reads the bytes; the path modes hand Chromium a path.
     const payloads = mode === 'paste' ? await readPastePayloads(resolved) : []
     return await this.underPolicy(options.dialog, async () => {
@@ -4004,17 +5108,24 @@ export class SessionBrowser implements SessionParticipant {
       const before = await this.stateOf(started)
       const cdp = this.cdpSession()
       if (mode === 'paste') {
-        return await this.pasteFiles(cdp, started, before, options.target, payloads, resolved)
+        return await this.pasteFiles(cdp, started, before, options.target, payloads, resolved, settleMs)
       }
       const target = options.target
       if (target === undefined) throw new Error('dsh-browser: browser_upload lost its element')
       const { target: element, recovered, result } = await this.actOn(
         target,
-        async (found): Promise<{ watch: SettleWatch; obstructed?: ElementRef }> => {
+        async (found): Promise<{ watch: SettleWatch; obstructed?: ElementRef; settle?: UploadSettle }> => {
+          // Read before anything is dispatched: an image that was already on the
+          // page is not a result of this upload, and text that already said
+          // "uploading" belongs to somebody else's upload.
+          const baseline = settleMs === 0 ? undefined : await this.uploadBaseline(cdp, found)
           if (mode === 'input') {
             const watch = await this.armSettle(cdp, started)
             await this.setFileInput(cdp, found, resolved)
-            return { watch }
+            const settle = baseline === undefined
+              ? undefined
+              : await this.uploadSettled(cdp, found, settleMs, baseline)
+            return { watch, ...settle === undefined ? {} : { settle } }
           }
           const page = this.requirePage()
           // Registered before the press, and its rejection consumed here: a click
@@ -4032,9 +5143,13 @@ export class SessionBrowser implements SessionParticipant {
               )
             }
             await chooser.setFiles(resolved.map(file => file.path))
+            const settle = baseline === undefined
+              ? undefined
+              : await this.uploadSettled(cdp, found, settleMs, baseline)
             return {
               watch: pressed.watch,
               ...pressed.obstructed === undefined ? {} : { obstructed: pressed.obstructed },
+              ...settle === undefined ? {} : { settle },
             }
           } catch (error) {
             // The listener's own `.catch` already consumed its rejection; this is
@@ -4053,6 +5168,7 @@ export class SessionBrowser implements SessionParticipant {
         }, result.watch),
         mode,
         files: resolved,
+        ...result.settle === undefined ? {} : { settle: result.settle },
       }
     })
   }
@@ -4065,6 +5181,7 @@ export class SessionBrowser implements SessionParticipant {
    * @param target - the element the caller named, when it named one.
    * @param payloads - the files, read and encoded.
    * @param files - the same files, for the report.
+   * @param settleMs - how long to watch the page settle, 0 to watch nothing.
    * @returns the ordinary action report plus the mode and files.
    * @throws {Error} when the page cannot build a transfer or the target is gone.
    */
@@ -4075,8 +5192,10 @@ export class SessionBrowser implements SessionParticipant {
     target: ElementTarget | undefined,
     payloads: readonly PastePayload[],
     files: readonly UploadFile[],
+    settleMs: number,
   ): Promise<UploadReport> {
     if (target === undefined) {
+      const baseline = settleMs === 0 ? undefined : await this.uploadBaseline(cdp, undefined)
       // Watching starts before the event: a page that inserts a preview from its
       // own paste handler has finished by the time the protocol call returns.
       const watch = await this.armSettle(cdp, started)
@@ -4084,9 +5203,16 @@ export class SessionBrowser implements SessionParticipant {
       // element the page has or it is not, and a page that ignores it is still a
       // page the files were offered to.
       await this.evaluateIn(cdp, pasteFilesExpression(payloads))
-      return { ...await this.settle(before, {}, watch), mode: 'paste', files }
+      const settle = baseline === undefined ? undefined : await this.uploadSettled(cdp, undefined, settleMs, baseline)
+      return {
+        ...await this.settle(before, {}, watch),
+        mode: 'paste',
+        files,
+        ...settle === undefined ? {} : { settle },
+      }
     }
     const { target: element, recovered, result } = await this.actOn(target, async (found) => {
+      const baseline = settleMs === 0 ? undefined : await this.uploadBaseline(cdp, found)
       await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: found.backendNodeId }).catch(() => {})
       const watch = await this.armSettle(cdp, started)
       // The focus is taken when the page allows it, and the event is dispatched
@@ -4101,7 +5227,8 @@ export class SessionBrowser implements SessionParticipant {
           + 'take a new snapshot and check the element, or use mode: "input" if the page has a file input',
         )
       }
-      return { watch }
+      const settle = baseline === undefined ? undefined : await this.uploadSettled(cdp, found, settleMs, baseline)
+      return { watch, ...settle === undefined ? {} : { settle } }
     })
     return {
       ...await this.settle(before, {
@@ -4110,7 +5237,55 @@ export class SessionBrowser implements SessionParticipant {
       }, result.watch),
       mode: 'paste',
       files,
+      ...result.settle === undefined ? {} : { settle: result.settle },
     }
+  }
+
+  /**
+   * What the page showed before an upload, when the call asked to watch it.
+   *
+   * Best effort by design: this is the baseline a bonus summary is measured
+   * against, so a page that will not answer costs the summary and not the
+   * upload. The element it is asked on is the one the call named; a call that
+   * named none asks the document, and the probe finds the focused editor itself.
+   * @param cdp - session attached to the active page.
+   * @param target - the element the call named, when it named one.
+   * @returns the baseline, or `undefined` when the page would not say.
+   */
+  private async uploadBaseline(cdp: CDPSession, target: RefTarget | undefined): Promise<UploadBaseline | undefined> {
+    const probe = uploadReadingProbe()
+    const answer = target === undefined
+      ? await this.evaluateIn(cdp, `(${probe}).call(null)`).catch(() => undefined)
+      : await this.callOnElement(cdp, target, probe).catch(() => undefined)
+    return readUploadBaseline(answer)
+  }
+
+  /**
+   * Watch the page until it turns the upload into a result, or the budget ends.
+   *
+   * The polling happens inside the page (see `uploadSettleProbe`), and the wait
+   * for that answer is bounded here: a page that stops running script mid-upload
+   * never settles its promise, and this runs after the files are already in — it
+   * must not turn a successful upload into a call that never returns.
+   * @param cdp - session attached to the active page.
+   * @param target - the element the call named, when it named one.
+   * @param budgetMs - how long the caller asked to watch.
+   * @param baseline - what the page showed before the upload.
+   * @returns the summary, with an unanswered page reported as not settled.
+   */
+  private async uploadSettled(
+    cdp: CDPSession,
+    target: RefTarget | undefined,
+    budgetMs: number,
+    baseline: UploadBaseline,
+  ): Promise<UploadSettle> {
+    const probe = uploadSettleProbe()
+    const work = target === undefined
+      ? this.evaluateIn(cdp, `(${probe}).call(null, ${String(budgetMs)}, ${JSON.stringify(baseline)})`)
+      : this.callOnElement(cdp, target, probe, [budgetMs, baseline])
+    const answer = await until(work, budgetMs + UPLOAD_SETTLE_GRACE_MS)
+    if (!answer.settled) return { settled: false }
+    return readUploadSettle(answer.value, baseline) ?? { settled: false }
   }
 
   /**
@@ -4468,6 +5643,8 @@ export class SessionBrowser implements SessionParticipant {
    * @param options - `preferVisible: false` keeps every candidate a locator
    * matched, including the hidden ones a drawn-element action would drop; an
    * upload uses it because the file input it fills is usually `display: none`.
+   * `hiddenNote: true` adds what the DOM says when a locator names nothing (see
+   * `locateRefusal`).
    * @returns what the action acted on, whether it had to be found again, and
    * whatever the action itself produced.
    * @throws {Error} when the target names no element, names several, or when the
@@ -4476,17 +5653,50 @@ export class SessionBrowser implements SessionParticipant {
   private async actOn<T>(
     target: ElementTarget,
     run: (found: RefTarget) => Promise<T>,
-    options: { preferVisible?: boolean } = {},
+    options: { preferVisible?: boolean; hiddenNote?: boolean } = {},
   ): Promise<{ target: RefTarget; recovered: boolean; result: T }> {
     const resolved = await this.resolveElement(target, options)
     try {
       return { target: resolved, recovered: false, result: await run(resolved) }
     } catch (error) {
-      if (!elementGone(error)) throw error
+      if (!elementGone(error)) throw await this.explainedRefusal(error, target, options)
       const healed = await this.healTarget(target, resolved, options)
-      if (healed === undefined) throw error
-      return { target: healed, recovered: true, result: await run(healed) }
+      if (healed === undefined) throw await this.explainedRefusal(error, target, options)
+      try {
+        return { target: healed, recovered: true, result: await run(healed) }
+      } catch (retry) {
+        throw await this.explainedRefusal(retry, target, options)
+      }
     }
+  }
+
+  /**
+   * Add what the DOM holds to a refusal that says the element is not drawn.
+   *
+   * A selector reaches an element the accessibility tree does not describe, so a
+   * hidden button found by one is not a miss at all: it resolves, and then has no
+   * box to be acted on. The reason it has none is the same story the miss path
+   * tells (see `locateRefusal`) — hidden until its container is hovered — so the
+   * two refusals share the sentence and the probe that produces it. Only those
+   * two refusals are touched: an obstruction, a disabled control, and a page
+   * that threw all keep the words they had, because a hidden match elsewhere on
+   * the page has nothing to do with them.
+   * @param error - the refusal the action produced.
+   * @param target - what the caller named.
+   * @param options - `hiddenNote` is what turns the note on.
+   * @returns the refusal, with the note appended when the DOM had something to say.
+   */
+  private async explainedRefusal(
+    error: unknown,
+    target: ElementTarget,
+    options: { hiddenNote?: boolean },
+  ): Promise<unknown> {
+    if (options.hiddenNote !== true || typeof target === 'string' || !notDrawn(error)) return error
+    const hidden = await this.hiddenMatches(hiddenQueryOf(target))
+    const note = hiddenNote(hidden)
+    if (note === '') return error
+    const message = error instanceof Error ? error.message : String(error)
+    return new Error(`${message}\n${note}`)
   }
 
   /**
@@ -4496,29 +5706,89 @@ export class SessionBrowser implements SessionParticipant {
    * of the page as it is now, and an answer of zero, several, or several of
    * which only one is drawn is decided here: acting on the first of several
    * would press an element the caller did not name, and reporting none would
-   * describe a page that is not empty as empty.
+   * describe a page that is not empty as empty. An `index` is the caller saying
+   * which of several it meant, so it replaces that refusal — the number counts
+   * the same list the refusal would have printed, which is the only order the
+   * caller has seen.
    * @param target - a ref from a snapshot, or a locator.
    * @param options - `preferVisible: false` skips the drawn-over-hidden choice,
-   * which is what a file input needs: the one a page listens to is hidden.
+   * which is what a file input needs: the one a page listens to is hidden;
+   * `hiddenNote: true` adds a sentence about matches the DOM holds but cannot
+   * draw, for the two tools whose callers most often meet one.
    * @returns the element to act on.
    * @throws {Error} when the ref is unknown, or the locator is not exactly one element.
    */
   private async resolveElement(
     target: ElementTarget,
-    options: { preferVisible?: boolean } = {},
+    options: { preferVisible?: boolean; hiddenNote?: boolean } = {},
   ): Promise<RefTarget> {
     if (typeof target === 'string') return this.nodeFor(target)
     const located = await this.locate(target)
     const candidates = options.preferVisible === false ? located : await this.visibleCandidates(located)
+    if (target.index !== undefined) {
+      const picked = indexedCandidate(candidates, target)
+      if (picked !== undefined) return picked
+      // The index is a question about this list, so an index that names nothing
+      // is answered by the list: how many there were and which one was asked for.
+      throw await this.locateRefusal(locateIndexError(target, candidates.length), target, candidates.length, options)
+    }
     const only = candidates.length === 1 ? candidates[0] : undefined
     if (only !== undefined) return only
     throw candidates.length === 0
-      ? locateMissError(target)
+      ? await this.locateRefusal(locateMissError(target), target, 0, options)
       // Each candidate is named by its ref when the page has one: the refusal
       // has to tell the caller which of the two identically named controls is
       // which, and a ref is the only handle an action can be aimed at.
       : locateAmbiguousError(target, candidates, candidate =>
         this.labels.labelFor(candidate.backendNodeId, candidate.role, candidate.name).label)
+  }
+
+  /**
+   * A locator's refusal, with what the DOM says about the matches nobody can see.
+   *
+   * "No element matches" is a true sentence about a page whose button is there
+   * and hidden — a hover-only container, a menu that opens on `mouseover` — and
+   * the caller cannot tell that page from one that has no such button at all.
+   * The note costs one read-only walk of the DOM, and it is asked only when the
+   * visible answer was nothing at all: a refusal that listed several matches, or
+   * an index past a list that exists, already tells the caller what it needs.
+   * @param error - the refusal the visible path built.
+   * @param locator - what the caller asked for.
+   * @param matches - how many elements the visible path found.
+   * @param options - `hiddenNote` is what turns the note on.
+   * @returns the refusal, with the note appended when the DOM had something to say.
+   */
+  private async locateRefusal(
+    error: Error,
+    locator: Locator,
+    matches: number,
+    options: { hiddenNote?: boolean },
+  ): Promise<Error> {
+    if (options.hiddenNote !== true || matches > 0) return error
+    const hidden = await this.hiddenMatches(hiddenQueryOf(locator))
+    const note = hiddenNote(hidden)
+    return note === '' ? error : new Error(`${error.message}\n${note}`)
+  }
+
+  /**
+   * What the DOM holds that a locator matched and no snapshot could show.
+   *
+   * Read-only, bounded, and silent about its own failures: this runs while a
+   * refusal is being written, so a page that went away, a selector it cannot
+   * parse, or a renderer too busy to answer all mean the same thing — nothing to
+   * add. The probe is written for `Runtime.evaluate` rather than for the
+   * accessibility tree because the whole point is the markup the tree does not
+   * describe.
+   * @param query - what to look for, in the page's own terms.
+   * @returns what the DOM said, or {@link NO_HIDDEN}.
+   */
+  private async hiddenMatches(query: HiddenQuery): Promise<HiddenMatches> {
+    try {
+      const answer = await until(this.evaluateIn(this.cdpSession(), hiddenMatchProbe(query)), HIDDEN_PROBE_MS)
+      return answer.settled ? readHiddenMatches(answer.value) : NO_HIDDEN
+    } catch {
+      return NO_HIDDEN
+    }
   }
 
   /**
@@ -4663,6 +5933,9 @@ export class SessionBrowser implements SessionParticipant {
     if (typeof target === 'string') return await this.findAgain(target, stale)
     const located = await this.locate(target).catch(() => [] as Located[])
     const candidates = options.preferVisible === false ? located : await this.visibleCandidates(located)
+    // An index names its element again as directly as a ref does; a locator
+    // without one only retries when the page still answers with one element.
+    if (target.index !== undefined) return indexedCandidate(candidates, target)
     // Only a single answer is safe to retry on: acting on the first of several
     // would land somewhere the caller did not name, which is the trade the
     // refusal in `resolveElement` already made.

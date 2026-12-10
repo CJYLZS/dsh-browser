@@ -17,14 +17,22 @@ import { BrowserPool } from '../src/browser/pool.ts'
 import {
   SessionBrowser,
   actionReadback,
+  chooserBudget,
   contentEditableProbe,
+  htmlToPlainText,
   pasteFilesExpression,
   pasteProbe,
+  readSetValue,
+  readUploadBaseline,
+  readUploadSettle,
   readbackProbe,
   selectFocusedProbe,
   selectorProbe,
-  stripHtml,
+  setValueProbe,
   typedProbe,
+  uploadReadingProbe,
+  uploadSettleBudget,
+  uploadSettleProbe,
 } from '../src/browser/session-browser.ts'
 import { PASTE_FILE_MAX_BYTES } from '../src/browser/upload.ts'
 import { formatPageInfo } from '../src/browser/page-info.ts'
@@ -1148,6 +1156,320 @@ test('a wait matches the element, not the text run inside it', async () => {
   assert.deepEqual(report.element, { role: 'button', name: 'engine ready' })
 })
 
+/** A page whose one image is the subject of an attribute wait. */
+const IMAGE_TREE = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Post' }, childIds: ['2'] },
+    { nodeId: '2', role: { value: 'image' }, name: { value: 'photo' }, backendDOMNodeId: 81 },
+  ],
+}
+
+/** Two buttons with one name, for the states an index has to pick between. */
+const TWO_STARTS = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Instances' }, childIds: ['2', '3'] },
+    { nodeId: '2', role: { value: 'button' }, name: { value: 'Start' }, backendDOMNodeId: 41 },
+    { nodeId: '3', role: { value: 'button' }, name: { value: 'Start' }, backendDOMNodeId: 42 },
+  ],
+}
+
+/** The same page after one of the two buttons went away. */
+const ONE_START = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Instances' }, childIds: ['2'] },
+    { nodeId: '2', role: { value: 'button' }, name: { value: 'Start' }, backendDOMNodeId: 41 },
+  ],
+}
+
+/** A page whose only text lives in a text field, the way a comment box's draft does. */
+const DRAFT_TREE = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Compose' }, childIds: ['2'] },
+    {
+      nodeId: '2',
+      role: { value: 'textbox' },
+      name: { value: 'Caption' },
+      value: { value: '![Uploading image]' },
+      backendDOMNodeId: 91,
+    },
+  ],
+}
+
+/** The same page after the field was cleared. */
+const CLEARED_DRAFT_TREE = {
+  nodes: [
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Compose' }, childIds: ['2'] },
+    { nodeId: '2', role: { value: 'textbox' }, name: { value: 'Caption' }, value: { value: '' }, backendDOMNodeId: 91 },
+  ],
+}
+
+test('a wait can wait for an element to be gone', async () => {
+  const { browser, page } = await started()
+  // A placeholder is on the page until the work it stands for finishes, and the
+  // answer the caller wants is "it is gone", not "the page has nothing".
+  let reads = 0
+  page.cdp.answers.set('Accessibility.getFullAXTree', () => {
+    reads += 1
+    return reads < 3 ? AX_TREE : { nodes: [] }
+  })
+  const report = await browser.wait({ locator: { text: 'Send' }, absent: true }, { timeoutMs: 1_000, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.equal(report.matches, 0)
+  assert.equal(report.element, undefined)
+  assert.ok(reads >= 3, `the wait asked the page ${String(reads)} time(s)`)
+})
+
+test('a wait that asked for an element to be gone reports that it is still there', async () => {
+  const { browser } = await started()
+  const report = await browser.wait({ locator: { text: 'Send' }, absent: true }, { timeoutMs: 20, pollMs: 1 })
+  assert.equal(report.matched, false)
+  assert.equal(report.matches, 1, 'the element the caller wanted gone was on the page the whole time')
+})
+
+test('an indexed absent wait is over when that position is gone, not when the page is empty', async () => {
+  const { browser, page } = await started()
+  let reads = 0
+  page.cdp.answers.set('Accessibility.getFullAXTree', () => {
+    reads += 1
+    return reads < 3 ? TWO_STARTS : ONE_START
+  })
+  const report = await browser.wait(
+    { locator: { role: 'button', name: 'Start', index: 1 }, absent: true },
+    { timeoutMs: 1_000, pollMs: 1 },
+  )
+  assert.equal(report.matched, true)
+  assert.equal(report.matches, 1, 'the page still has the other button, which is not what was asked about')
+  assert.equal(report.element, undefined)
+})
+
+test('an indexed absent wait keeps waiting while that position still matches', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', ONE_START)
+  const report = await browser.wait(
+    { locator: { role: 'button', name: 'Start', index: 0 }, absent: true },
+    { timeoutMs: 20, pollMs: 1 },
+  )
+  assert.equal(report.matched, false)
+  assert.equal(report.matches, 1, 'the position the caller wanted gone still matches')
+})
+
+test('a wait can wait for an element to stop being drawn', async () => {
+  const { browser, page } = await started()
+  // A loading veil is usually hidden rather than removed: the page keeps the
+  // node and flips a style, so counting matches would never see it go.
+  let asked = 0
+  page.cdp.answers.set('Runtime.callFunctionOn', () => {
+    asked += 1
+    return { result: { value: asked < 2 } }
+  })
+  const report = await browser.wait(
+    { locator: { role: 'button', name: 'Send' }, hidden: true },
+    { timeoutMs: 500, pollMs: 1 },
+  )
+  assert.equal(report.matched, true)
+  assert.ok(asked >= 2, `the page was asked whether it is drawn ${String(asked)} time(s)`)
+})
+
+test('a hidden wait is over when the element is gone', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', { nodes: [] })
+  const report = await browser.wait({ locator: { text: 'Send' }, hidden: true }, { timeoutMs: 100, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.deepEqual(page.cdp.method('Runtime.callFunctionOn'), [], 'a gone element has no drawing to ask about')
+})
+
+test('a wait for a hidden element says how many matches are still drawn', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: true } })
+  const report = await browser.wait(
+    { locator: { role: 'button', name: 'Send' }, hidden: true },
+    { timeoutMs: 20, pollMs: 1 },
+  )
+  assert.equal(report.matched, false)
+  assert.equal(report.matches, 1)
+  assert.equal(report.visible, 1)
+})
+
+test('a page that cannot say whether an element is drawn is asked again, not believed', async () => {
+  const { browser, page } = await started()
+  // A node replaced between the tree read and the question answers nothing.
+  // Reporting "hidden" there would let the caller proceed while the element is
+  // still on screen, so the wait keeps asking.
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: {} })
+  const report = await browser.wait(
+    { locator: { text: 'Send' }, hidden: true },
+    { timeoutMs: 20, pollMs: 1 },
+  )
+  assert.equal(report.matched, false, 'an unanswered drawing question was taken as hidden')
+})
+
+test('an indexed hidden wait asks about that element alone', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', TWO_STARTS)
+  page.cdp.answers.set('DOM.resolveNode', (params: Record<string, unknown>) => ({
+    object: { objectId: `node-${String(params['backendNodeId'])}` },
+  }))
+  page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => ({
+    result: { value: params['objectId'] !== 'node-42' },
+  }))
+  const report = await browser.wait(
+    { locator: { role: 'button', name: 'Start', index: 1 }, hidden: true },
+    { timeoutMs: 200, pollMs: 1 },
+  )
+  assert.equal(report.matched, true)
+  const asked = page.cdp.method('DOM.resolveNode').map(call => call.params['backendNodeId'])
+  assert.ok(asked.length > 0, 'the wait never asked the page about a drawing')
+  assert.deepEqual([...new Set(asked)], [42], 'the wait asked about an element nobody named')
+})
+
+test('the hidden probe covers every way a page hides an element', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: false } })
+  await browser.wait({ locator: { role: 'button', name: 'Send' }, hidden: true }, { timeoutMs: 100, pollMs: 1 })
+  const probe = String(page.cdp.method('Runtime.callFunctionOn').at(-1)?.params['functionDeclaration'])
+  // Each of these is a way a real page hides something, and a wait that only
+  // counted matches would report none of them.
+  assert.match(probe, /getBoundingClientRect/)
+  assert.match(probe, /display === 'none'/)
+  assert.match(probe, /visibility === 'hidden' \|\| style\.visibility === 'collapse'/)
+  assert.match(probe, /Number\(style\.opacity\) === 0/)
+  assert.match(probe, /node\.hidden === true/)
+  // A hidden shadow host is not an ancestor element, so the walk crosses hosts.
+  assert.match(probe, /getRootNode/)
+})
+
+test('a wait can wait for a src to stop being a blob: URL', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', IMAGE_TREE)
+  let asked = 0
+  page.cdp.answers.set('Runtime.callFunctionOn', () => {
+    asked += 1
+    return { result: { value: asked < 3 ? 'blob:https://example.test/1' : 'https://cdn.example.test/1.jpg' } }
+  })
+  const report = await browser.wait({
+    locator: { role: 'image', name: 'photo' },
+    attribute: { name: 'src', pattern: /^https:\/\//, notPattern: /^(blob:|data:)/ },
+  }, { timeoutMs: 500, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.equal(report.attributeValue, 'https://cdn.example.test/1.jpg')
+  assert.deepEqual(report.element, { role: 'image', name: 'photo' })
+  assert.ok(asked >= 3, `the attribute was read ${String(asked)} time(s)`)
+})
+
+test('a notPattern wait does not pass while the attribute is missing', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', IMAGE_TREE)
+  // An <img> whose src has not been set yet is not "no longer a blob:" — a
+  // wait that passed here would hand the caller an image that does not exist.
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: null } })
+  const report = await browser.wait({
+    locator: { role: 'image', name: 'photo' },
+    attribute: { name: 'src', notPattern: /^(blob:|data:)/ },
+  }, { timeoutMs: 20, pollMs: 1 })
+  assert.equal(report.matched, false)
+  assert.equal(report.attributeValue, undefined)
+  assert.equal(report.matches, 1)
+})
+
+test('a wait for an attribute as such is over once the page sets it', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', IMAGE_TREE)
+  let asked = 0
+  page.cdp.answers.set('Runtime.callFunctionOn', () => {
+    asked += 1
+    return { result: { value: asked < 2 ? null : 'data:image/png;base64,AAAA' } }
+  })
+  const report = await browser.wait({
+    locator: { role: 'image', name: 'photo' },
+    attribute: { name: 'src' },
+  }, { timeoutMs: 500, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.equal(report.attributeValue, 'data:image/png;base64,AAAA')
+})
+
+test('a pattern and a notPattern are both required', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', IMAGE_TREE)
+  // Matches the pattern and fails the notPattern: only the AND is a wait worth
+  // having, and a wait that took either rule alone would return here.
+  page.cdp.answers.set('Runtime.callFunctionOn', {
+    result: { value: 'blob:https://cdn.example.test/1.jpg' },
+  })
+  const report = await browser.wait({
+    locator: { role: 'image', name: 'photo' },
+    attribute: { name: 'src', pattern: /cdn\.example\.test/, notPattern: /^blob:/ },
+  }, { timeoutMs: 20, pollMs: 1 })
+  assert.equal(report.matched, false)
+  assert.equal(report.attributeValue, 'blob:https://cdn.example.test/1.jpg')
+})
+
+test('an indexed attribute wait reads the attribute of the element it names', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', TWO_STARTS)
+  page.cdp.answers.set('DOM.resolveNode', (params: Record<string, unknown>) => ({
+    object: { objectId: `node-${String(params['backendNodeId'])}` },
+  }))
+  page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => ({
+    result: { value: params['objectId'] === 'node-42' ? 'ready' : 'waiting' },
+  }))
+  const report = await browser.wait({
+    locator: { role: 'button', name: 'Start', index: 1 },
+    attribute: { name: 'data-state', pattern: /^ready$/ },
+  }, { timeoutMs: 200, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.equal(report.attributeValue, 'ready')
+  const asked = page.cdp.method('DOM.resolveNode').map(call => call.params['backendNodeId'])
+  assert.ok(asked.length > 0, 'the attribute was never read')
+  assert.deepEqual([...new Set(asked)], [42], 'the wait read an attribute of an element nobody named')
+})
+
+test('an absent wait on a selector is over when the page stops answering it', async () => {
+  const { browser, page } = await started()
+  let reads = 0
+  // The page's own walk answers with the placeholder twice and then with
+  // nothing, which is what removing the element looks like from CSS.
+  const matches: Record<string, number[]> = {
+    get '#placeholder'() {
+      reads += 1
+      return reads < 3 ? [90] : []
+    },
+  }
+  answerSelectors(page, matches)
+  const report = await browser.wait(
+    { locator: { selector: '#placeholder' }, absent: true },
+    { timeoutMs: 1_000, pollMs: 1 },
+  )
+  assert.equal(report.matched, true)
+  assert.equal(report.matches, 0)
+  assert.ok(reads >= 3, `the selector was resolved ${String(reads)} time(s)`)
+})
+
+test('a text wait finds what a text field holds, not only its name', async () => {
+  const { browser, page } = await started()
+  // A comment box's draft is `value` in the accessibility tree and `value="…"`
+  // in a snapshot; before this it was the one piece of a page's text a caller
+  // could read but not name.
+  page.cdp.answers.set('Accessibility.getFullAXTree', DRAFT_TREE)
+  const report = await browser.wait({ locator: { text: 'Uploading' } }, { timeoutMs: 200, pollMs: 1 })
+  assert.equal(report.matched, true)
+  assert.deepEqual(report.element, { role: 'textbox', name: 'Caption' })
+})
+
+test('a text wait can wait for a text field to stop holding something', async () => {
+  const { browser, page } = await started()
+  let reads = 0
+  page.cdp.answers.set('Accessibility.getFullAXTree', () => {
+    reads += 1
+    return reads < 3 ? DRAFT_TREE : CLEARED_DRAFT_TREE
+  })
+  const report = await browser.wait(
+    { locator: { text: 'Uploading image' }, absent: true },
+    { timeoutMs: 1_000, pollMs: 1 },
+  )
+  assert.equal(report.matched, true)
+  assert.equal(report.matches, 0)
+})
+
 test('a click that navigates reports the address it landed on, not the one it left', async () => {
   const { browser, page } = await started()
   await browser.snapshot()
@@ -1826,6 +2148,73 @@ test('a locator that matches two elements refuses instead of choosing one', asyn
   assert.deepEqual(pointerCalls(page), [], 'an ambiguous locator clicked something')
 })
 
+test('an index picks which of several matches a locator names', async () => {
+  // Without one the call is still refused: adding the index did not turn the
+  // strict default into "quietly choose the first one".
+  const strict = await started()
+  strict.page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+  await assert.rejects(
+    () => strict.browser.click({ role: 'button', name: 'Stop' }),
+    /matches 2 elements/,
+  )
+
+  for (const [index, backendNodeId] of [[0, 61], [1, 62]] as const) {
+    const { browser, page } = await started()
+    page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+    const report = await browser.click({ role: 'button', name: 'Stop', index })
+    assert.deepEqual(report.element, { role: 'button', name: 'Stop' })
+    // The element that was pressed is the one at that position: `Stop` in the
+    // Running region is 0 and the one in Idle is 1, in the order the refusal
+    // lists them. The scroll call is the press path's, once per click.
+    assert.deepEqual(
+      page.cdp.method('DOM.scrollIntoViewIfNeeded').map(call => call.params),
+      [{ backendNodeId }],
+    )
+  }
+})
+
+test('an index past the last match is refused with the number of matches', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+  await assert.rejects(() => browser.click({ role: 'button', name: 'Stop', index: 2 }), (error: Error) => {
+    assert.match(error.message, /has no element at index 2/)
+    assert.match(error.message, /it matches 2 elements/)
+    return true
+  })
+  assert.deepEqual(pointerCalls(page), [], 'an out-of-range index pressed something')
+})
+
+test('a negative index is refused rather than counted from the end', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+  await assert.rejects(() => browser.click({ role: 'button', name: 'Stop', index: -1 }), /0-based/)
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('an index picks a match a CSS selector found, in the page\'s own order', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+  answerSelectors(page, { button: [61, 62] })
+  const report = await browser.click({ selector: 'button', index: 1 })
+  assert.deepEqual(report.element, { role: 'button', name: 'Stop' })
+  assert.deepEqual(
+    page.cdp.method('DOM.scrollIntoViewIfNeeded').map(call => call.params),
+    [{ backendNodeId: 62 }],
+  )
+})
+
+test('a CSS selector with an index past its matches is refused with the count', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Accessibility.getFullAXTree', AMBIGUOUS_TREE)
+  answerSelectors(page, { button: [61, 62] })
+  await assert.rejects(() => browser.click({ selector: 'button', index: 5 }), (error: Error) => {
+    assert.match(error.message, /selector "button" has no element at index 5/)
+    assert.match(error.message, /it matches 2 elements/)
+    return true
+  })
+  assert.deepEqual(pointerCalls(page), [])
+})
+
 test('a locator the page does not answer refuses and points at the snapshot', async () => {
   const { browser, page } = await started()
   await assert.rejects(
@@ -2086,6 +2475,26 @@ test('a whole-page capture clips to the document and reaches past the viewport',
   assert.equal(page.cdp.method('Page.captureScreenshot')[0]?.params['captureBeyondViewport'], true)
   assert.equal(shot.width, 1280)
   assert.equal(shot.height, 1440, 'a full-page capture reported the viewport height')
+})
+
+test('a scaled display reports a capture as whole pixels, never as a fraction', async () => {
+  const { browser, page } = await started()
+  // Measured 2026-12-10 on Windows at 125% scaling: the visual viewport is
+  // 1236.6667 × 1225.3333 CSS pixels. The size is part of a tool result whose
+  // schema declares integers, so the fraction made every capture fail
+  // validation even though the JPEG had already been written.
+  page.cdp.answers.set('Page.getLayoutMetrics', {
+    cssVisualViewport: { clientWidth: 1236.6667, clientHeight: 1225.3333 },
+    cssContentSize: { width: 1236.6667, height: 2450.6667 },
+  })
+  const viewport = await browser.screenshot()
+  assert.equal(viewport.width, 1237)
+  assert.equal(viewport.height, 1225)
+  assert.equal(Number.isInteger(viewport.width) && Number.isInteger(viewport.height), true)
+  const whole = await browser.screenshot({ fullPage: true })
+  assert.equal(whole.width, 1237)
+  assert.equal(whole.height, 2451)
+  assert.equal(Number.isInteger(whole.width) && Number.isInteger(whole.height), true)
 })
 
 test('an element capture clips to the element, without scrolling the page', async () => {
@@ -2710,14 +3119,24 @@ test('a paste with html offers both formats and falls back to the markup\'s word
   assert.equal(scratch.some(expression => expression.includes('.select?.()')), false, 'an html paste cleared the field')
 })
 
-test('stripHtml keeps the words and the block boundaries', () => {
+test('htmlToPlainText keeps the words, the block boundaries, and the entities', () => {
   assert.equal(
-    stripHtml('<h2>Title</h2><p>Hello <strong>bold</strong> &amp; <a href="#x">linked</a></p>'),
+    htmlToPlainText('<h2>Title</h2><p>Hello <strong>bold</strong> &amp; <a href="#x">linked</a></p>'),
     'Title\nHello bold & linked',
   )
-  assert.equal(stripHtml('<p>one</p><p>two</p><ul><li>a</li><li>b</li></ul>'), 'one\ntwo\na\nb')
-  assert.equal(stripHtml('<script>alert(1)</script><p>safe</p>'), 'safe')
-  assert.equal(stripHtml('<p>line<br>break</p>'), 'line\nbreak')
+  assert.equal(htmlToPlainText('<p>one</p><p>two</p><ul><li>a</li><li>b</li></ul>'), 'one\ntwo\na\nb')
+  assert.equal(htmlToPlainText('<script>alert(1)</script><style>p{color:red}</style><p>safe</p>'), 'safe')
+  assert.equal(htmlToPlainText('<p>line<br>break</p>'), 'line\nbreak')
+  // What a caller writing markup actually writes: entities that stand for a
+  // character, named and numeric, and `&amp;lt;` which must not become `<`.
+  assert.equal(htmlToPlainText('<p>&lt;b&gt; &quot;q&quot; &#39;a&#39; &amp;lt;</p>'), '<b> "q" \'a\' &lt;')
+  assert.equal(htmlToPlainText('<p>&#x1F600; &#128512; &#xZZ;</p>'), '😀 😀 &#xZZ;')
+  // Blocks are lines, and a run of block boundaries collapses to one blank line
+  // rather than to as many blank lines as the markup had tags.
+  assert.equal(htmlToPlainText('<h1>A</h1><p>B</p><div>C</div>'), 'A\nB\nC')
+  assert.equal(htmlToPlainText('<p>a</p><p></p><p></p><p>b</p>'), 'a\n\nb')
+  // A comment is not text a person reads.
+  assert.equal(htmlToPlainText('<p>a</p><!-- note --><p>b</p>'), 'a\nb')
 })
 
 test('the paste probe puts markup beside the text on the event\'s own clipboard', () => {
@@ -3608,14 +4027,19 @@ test('a readback the page would not give is reported as nothing at all', () => {
  * @param page - the fake page to answer on.
  * @param before - what the first read returns.
  * @param after - what the second read returns.
+ * @param more - further reads in order, for a call that retried its write.
  */
-function answerReadback(page: FakePage, before: unknown, after: unknown): void {
-  const reads: unknown[] = [before, after]
+function answerReadback(page: FakePage, before: unknown, after: unknown, ...more: unknown[]): void {
+  const reads: unknown[] = [before, after, ...more]
   page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
     const expression = String(params['expression'] ?? '')
     if (expression.includes('performance.timeOrigin')) {
       return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
     }
+    // A page that takes pastes, which is what the retry offers it: the probe
+    // answers `handled` and the fallback stops there instead of inserting the
+    // characters a second time.
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'handled' } }
     if (expression.includes('sample')) return { result: { value: reads.shift() ?? null } }
     return { result: { value: 'evaluated' } }
   })
@@ -3637,12 +4061,26 @@ test('a write the page dropped is reported as an empty readback', async () => {
   assert.deepEqual(report.readback, { beforeLength: 3, afterLength: 0, empty: true, unchanged: false })
 })
 
-test('a write that left the field untouched is reported with both counts', async () => {
+test('a write that left the field untouched is retried as a paste, and both failures are reported', async () => {
   const { browser, page } = await started()
   await browser.snapshot()
-  answerReadback(page, { length: 3, sample: 'old' }, { length: 3, sample: 'old' })
-  const report = await browser.type('e1', 'new')
-  assert.deepEqual(report.readback, { beforeLength: 3, afterLength: 3, empty: false, unchanged: true })
+  // The controlled-editor shape: the characters go in and the page puts the old
+  // value back, twice — once typed, once pasted. Four reads: before/after for
+  // each attempt.
+  answerReadback(
+    page,
+    { length: 3, sample: 'old' }, { length: 3, sample: 'old' },
+    { length: 3, sample: 'old' }, { length: 3, sample: 'old' },
+  )
+  const message = await browser.type('e1', 'new').catch((error: Error) => error.message)
+  assert.match(String(message), /the field content did not change after typing \(3 → 3 chars\)/)
+  assert.match(String(message), /automatic paste fallback did not change it either/)
+  // The retry really was a paste, and really carried the same text.
+  assert.deepEqual(page.cdp.method('Input.insertText'), [{ method: 'Input.insertText', params: { text: 'new' } }])
+  assert.ok(
+    page.cdp.method('Runtime.evaluate').some(call => String(call.params.expression).includes('ClipboardEvent')),
+    'the retry did not offer the page a paste',
+  )
 })
 
 test('typing where the focus already is reads the field back too', async () => {
@@ -3669,5 +4107,692 @@ test('a page that will not read the field back leaves the report as it was', asy
   await browser.snapshot()
   const report = await browser.type('e1', 'hello')
   assert.equal(report.readback, undefined)
+})
+
+/** The one pointer event a hover sends. */
+const HOVER_POINTER = [{ type: 'mouseMoved', x: 20, y: 30, button: 'none', clickCount: 0 }]
+
+test('a hover moves the pointer and sends no press', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  const report = await browser.hover('e2')
+  assert.deepEqual(pointerCalls(page), HOVER_POINTER, 'a hover pressed instead of moving')
+  assert.deepEqual(report.element, { role: 'button', name: 'Send' })
+})
+
+test('a hover names its element the way a click does', async () => {
+  const { browser, page } = await started()
+  const report = await browser.hover({ role: 'button', name: 'Send' })
+  assert.deepEqual(report.element, { role: 'button', name: 'Send' })
+  assert.deepEqual(pointerCalls(page), HOVER_POINTER)
+  assert.deepEqual(page.cdp.method('DOM.scrollIntoViewIfNeeded')[0]?.params, { backendNodeId: 31 })
+})
+
+test('a hover at a point moves the pointer there and names no element', async () => {
+  const { browser, page } = await started()
+  const report = await browser.hover(undefined, { at: { x: 100, y: 200 } })
+  assert.equal(report.element, undefined)
+  assert.deepEqual(pointerCalls(page), [{ type: 'mouseMoved', x: 100, y: 200, button: 'none', clickCount: 0 }])
+})
+
+test('a point outside the viewport is refused rather than sent nowhere', async () => {
+  const { browser, page } = await started()
+  await assert.rejects(
+    () => browser.hover(undefined, { at: { x: 5000, y: 10 } }),
+    /outside the page's viewport of 1280x720/,
+  )
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('a hover that names no place is refused, and so is one that names two', async () => {
+  const { browser, page } = await started()
+  await assert.rejects(() => browser.hover(undefined), /needs an element to move the pointer onto, or a point/)
+  await assert.rejects(() => browser.hover('e2', { at: { x: 1, y: 2 } }), /both an element and a point/)
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('a viewer is told the pointer arrived, as a hover rather than a press', async () => {
+  const { browser } = await started()
+  await browser.snapshot()
+  const seen: { kind: string; x: number; y: number; targetId?: string; button?: string }[] = []
+  browser.watchActions((event) => { seen.push(event) })
+  await browser.hover('e2')
+  assert.deepEqual(seen, [{ kind: 'hover', x: 20 / 1280, y: 30 / 720, targetId: 'target-0' }])
+})
+
+test('a hover the page says would land elsewhere is refused, and force reports what received it', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  answerObstruction(page, { role: 'generic', name: 'Add an image menu' })
+  await assert.rejects(
+    () => browser.hover('e2'),
+    /the pointer would land on generic "Add an image menu" \[ref=e3\], not button "Send".*force: true/,
+  )
+  assert.deepEqual(pointerCalls(page), [], 'a refused hover was dispatched anyway')
+  const forced = await browser.hover('e2', { force: true })
+  assert.deepEqual(forced.obstructed, { role: 'generic', name: 'Add an image menu', ref: 'e3' })
+  assert.deepEqual(pointerCalls(page), HOVER_POINTER)
+})
+
+test('a hover on a disabled control still moves the pointer, because a page drops events and not hover', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  // A press on a disabled control is refused (the page drops it); a hover is
+  // not, and refusing it would hide the tooltip or greyed overlay a caller is
+  // looking at by hovering one.
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { ...PRESS, dis: true } } })
+  const report = await browser.hover('e2')
+  assert.deepEqual(pointerCalls(page), HOVER_POINTER)
+  assert.deepEqual(report.element, { role: 'button', name: 'Send' })
+})
+
+test('a hover watches the page before the pointer arrives', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  let armedBeforeMove = false
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('MutationObserver')) {
+      armedBeforeMove = page.cdp.method('Input.dispatchMouseEvent').length === 0
+      return { result: { value: 0 } }
+    }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.hover('e2')
+  assert.equal(armedBeforeMove, true, 'the observer was installed after the pointer moved')
+})
+
+test('a hover that opened a menu reports the change it made', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('__dshSettle')) return { result: { value: { mutations: 1, settled: true } } }
+    return { result: { value: 'evaluated' } }
+  })
+  const report = await browser.hover('e2')
+  assert.deepEqual(report.changed, ['dom'])
+})
+
+/**
+ * Answer the DOM probe a locator miss asks, on top of what the page already says.
+ *
+ * The page is handed a plain expression, so the probe is recognised by the one
+ * literal it reads a name from (`aria-labelledby`) — the same way the other
+ * probes in this suite are recognised by theirs.
+ * @param page - the fake page to answer on.
+ * @param answer - what the DOM should say; a function, for a page that changes.
+ */
+function answerHiddenProbe(page: FakePage, answer: unknown | (() => unknown)): void {
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('aria-labelledby')) {
+      return { result: { value: typeof answer === 'function' ? (answer as () => unknown)() : answer } }
+    }
+    return { result: { value: 'evaluated' } }
+  })
+}
+
+/**
+ * The question the DOM was asked about hidden matches, when it was asked one.
+ * @param page - the fake page to read.
+ * @returns the evaluate call's parameters, or `undefined` when nothing was asked.
+ */
+function hiddenProbeCall(page: FakePage): Record<string, unknown> | undefined {
+  return page.cdp.method('Runtime.evaluate')
+    .map(call => call.params)
+    .find(params => String(params['expression']).includes('aria-labelledby'))
+}
+
+test('a click that names nothing visible says what the DOM holds and why it is hidden', async () => {
+  const { browser, page } = await started()
+  answerHiddenProbe(page, { count: 1, reason: 'visibility:hidden' })
+  await assert.rejects(() => browser.click({ role: 'button', name: 'Add an image' }), (error: Error) => {
+    assert.match(error.message, /no element matches button "Add an image"/)
+    assert.match(
+      error.message,
+      /Note: found 1 hidden match in DOM \(e\.g\. visibility:hidden\); try hovering its container or using paste\/input mode\./,
+    )
+    return true
+  })
+  assert.deepEqual(pointerCalls(page), [])
+  // The question the DOM was asked is the locator the caller wrote, not a
+  // second guess at it.
+  assert.match(String(hiddenProbeCall(page)?.['expression']), /"kind":"role","role":"button","name":"Add an image"/)
+})
+
+test('a hover that names nothing visible adds the same sentence', async () => {
+  const { browser, page } = await started()
+  answerHiddenProbe(page, { count: 3, reason: 'opacity:0' })
+  await assert.rejects(
+    () => browser.hover({ text: 'Add an image' }),
+    /Note: found 3 hidden matches in DOM \(e\.g\. opacity:0\)/,
+  )
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('a DOM with no hidden match leaves the refusal exactly as it was', async () => {
+  const { browser, page } = await started()
+  answerHiddenProbe(page, { count: 0 })
+  const message = await browser.click({ role: 'button', name: 'Nope' }).catch((error: Error) => error.message)
+  assert.match(String(message), /no element matches button "Nope"/)
+  assert.doesNotMatch(String(message), /Note: found/)
+})
+
+test('a DOM probe that cannot answer leaves the refusal exactly as it was', async () => {
+  const { browser, page } = await started()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('aria-labelledby')) throw new Error('Execution context was destroyed')
+    return { result: { value: 'evaluated' } }
+  })
+  const message = await browser.click({ role: 'button', name: 'Nope' }).catch((error: Error) => error.message)
+  assert.match(String(message), /no element matches button "Nope"/)
+  assert.doesNotMatch(String(message), /Note: found/)
+})
+
+test('a stale ref is refused without asking the DOM about hidden matches', async () => {
+  const { browser, page } = await started()
+  // A ref names an answer about one document; there is no locator to put to the
+  // DOM, and a hidden match could not be what the caller meant anyway.
+  await assert.rejects(() => browser.click('e9'), /not a ref from a snapshot/)
+  assert.equal(hiddenProbeCall(page), undefined)
+})
+
+test('a snapshot query nobody answered says what the DOM holds and why it is hidden', async () => {
+  const { browser, page } = await started()
+  answerHiddenProbe(page, { count: 2, reason: 'display:none' })
+  const snapshot = await browser.snapshot({ find: 'Add an image' })
+  assert.match(snapshot.text, /Nothing in the page matches "Add an image"/)
+  assert.match(snapshot.text, /Note: found 2 hidden matches in DOM \(e\.g\. display:none\)/)
+  // A substring query is case-insensitive in the tree, so the DOM is asked in
+  // the same normalized form rather than with the caller's capitalisation.
+  assert.match(String(hiddenProbeCall(page)?.['expression']), /"kind":"text","text":"add an image"/)
+})
+
+test('a snapshot query searches the DOM with the expression it searched the tree with', async () => {
+  const { browser, page } = await started()
+  answerHiddenProbe(page, { count: 1, reason: 'zero-size' })
+  const snapshot = await browser.snapshot({ find: '/add\\s+an image/i' })
+  assert.match(snapshot.text, /Note: found 1 hidden match in DOM \(e\.g\. zero-size\)/)
+  assert.match(
+    String(hiddenProbeCall(page)?.['expression']),
+    /"kind":"regex","source":"add\\\\s\+an image","flags":"i"/,
+  )
+})
+
+test('a selector that reaches an element with no box says what the DOM hides it with', async () => {
+  const { browser, page } = await started()
+  // A selector is answered by the page's own walk, so it reaches the hidden
+  // button the accessibility tree does not describe: the call resolves, and only
+  // the press discovers there is nothing to press. That refusal is the second
+  // place the DOM's answer belongs.
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('const selector = ')) return { result: { value: 1 } }
+    if (expression === 'globalThis.__dshMatches[0]') return { result: { objectId: 'match-0' } }
+    if (expression.includes('aria-labelledby')) {
+      return { result: { value: { count: 1, reason: 'display:none' } } }
+    }
+    return { result: { value: 'evaluated' } }
+  })
+  page.cdp.answers.set('DOM.describeNode', { node: { backendNodeId: 99, nodeName: 'BUTTON' } })
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { ok: false } } })
+  await assert.rejects(() => browser.click({ selector: '#add' }), (error: Error) => {
+    assert.match(error.message, /has no visible box in the page/)
+    assert.match(error.message, /Note: found 1 hidden match in DOM \(e\.g\. display:none\)/)
+    return true
+  })
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('a refusal that is not about drawing the element gains no note', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  // The page says a disabled control would drop the press. A hidden match
+  // elsewhere on the page says nothing about that, so the refusal keeps its
+  // words even though the DOM probe would have answered.
+  answerHiddenProbe(page, { count: 2, reason: 'visibility:hidden' })
+  page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { ...PRESS, dis: true } } })
+  const message = await browser.click('e2').catch((error: Error) => error.message)
+  assert.match(String(message), /is disabled/)
+  assert.doesNotMatch(String(message), /Note: found/)
+  assert.deepEqual(pointerCalls(page), [])
+})
+
+test('a snapshot query that matched asks the DOM nothing', async () => {
+  const { browser, page } = await started()
+  const snapshot = await browser.snapshot({ find: 'Send' })
+  assert.match(snapshot.text, /1 node matches "Send"/)
+  assert.equal(hiddenProbeCall(page), undefined)
+})
+
+test('a chooser waits ten seconds unless the caller names a budget', () => {
+  // Measured 2026-12-10: five seconds was not enough for a control that builds
+  // its input from a promise, and the old default turned that into "no file
+  // chooser opened".
+  assert.equal(chooserBudget(undefined), 10_000)
+  assert.equal(chooserBudget(500), 500)
+  // The cap is the caller's protection against its own arithmetic.
+  assert.equal(chooserBudget(90_000), 30_000)
+  assert.throws(() => chooserBudget(0), /positive timeoutMs/)
+  assert.throws(() => chooserBudget(Number.NaN), /positive timeoutMs/)
+})
+
+test('a settle budget is a whole number of milliseconds, or nothing at all', () => {
+  assert.equal(uploadSettleBudget(undefined), 0)
+  assert.equal(uploadSettleBudget(0), 0)
+  assert.equal(uploadSettleBudget(5_000), 5_000)
+  assert.equal(uploadSettleBudget(60_000), 60_000)
+  assert.throws(() => uploadSettleBudget(-1), /settleMs -1/)
+  assert.throws(() => uploadSettleBudget(60_001), /settleMs 60001/)
+  assert.throws(() => uploadSettleBudget(1.5), /settleMs 1.5/)
+})
+
+test('a settle summary of the page clips what the page reports', () => {
+  // A data: URL is a legitimate image source and can be megabytes; the result is
+  // conversation history, so the page does not get to decide its length.
+  const long = `data:image/png;base64,${'A'.repeat(500)}`
+  const summary = readUploadSettle(
+    { settled: true, images: [long, 'https://cdn.test/a.png'], text: `line one\n\n  line two  ` },
+    { images: [], text: '' },
+  )
+  assert.equal(summary?.settled, true)
+  assert.equal(summary?.images?.[0]?.length, 201)
+  assert.ok(summary?.images?.[0]?.endsWith('…'))
+  assert.equal(summary?.images?.[1], 'https://cdn.test/a.png')
+  assert.equal(summary?.textChanged, 'line one line two')
+  // A summary with no new image and no changed text says neither.
+  assert.deepEqual(readUploadSettle({ settled: false, images: [], text: '' }, { images: [], text: '' }), {
+    settled: false,
+  })
+  // A page cannot make the tool result carry a thousand URLs.
+  const many = readUploadSettle({ settled: true, images: Array.from({ length: 40 }, (_, i) => `https://x/${String(i)}`) }, { images: [] })
+  assert.equal(many?.images?.length, 10)
+  // Nothing usable reads as nothing to say.
+  assert.equal(readUploadSettle('evaluated', { images: [] }), undefined)
+  assert.deepEqual(readUploadBaseline({ images: ['a', 3, 'b'], text: 'x' }), { images: ['a', 'b'], text: 'x' })
+  assert.deepEqual(readUploadBaseline('evaluated'), undefined)
+})
+
+test('the settle probe ends as soon as the page has a real URL, not when the budget does', async () => {
+  // The probe is page source, so it is run here against the smallest document it
+  // reads: one img whose src changes from a blob: to a real URL between polls.
+  let src = 'blob:https://example.test/1'
+  const image = { get currentSrc() { return src }, get src() { return src } }
+  const document = {
+    querySelectorAll: (selector: string) => selector === 'img' ? [image] : [],
+    activeElement: null,
+  }
+  const run = new Function('globalThis', `return (${uploadSettleProbe()})`) as
+    (scope: unknown) => (budget: number, baseline: unknown) => Promise<unknown>
+  const probe = run({ document })
+  const started = Date.now()
+  const answer = probe.call(null, 5_000, { images: [] })
+  // The page turns its temporary URL into a real one on the second poll.
+  setTimeout(() => { src = 'https://cdn.test/cover.png' }, 300)
+  const settled = await answer as { settled: boolean; images: string[] }
+  assert.equal(settled.settled, true)
+  assert.deepEqual(settled.images, ['https://cdn.test/cover.png'])
+  // Early exit is the point: the whole point of the poll is not to sit out a
+  // five-second budget after the page has already answered.
+  assert.ok(Date.now() - started < 2_000, 'the probe waited out its budget after the page settled')
+})
+
+test('the settle probe waits while the page still shows an upload placeholder', async () => {
+  let text = 'Uploading cover.png…'
+  const editor = {
+    nodeType: 1,
+    tagName: 'TEXTAREA',
+    isContentEditable: false,
+    shadowRoot: null,
+    getAttribute: () => null,
+    get value() { return text },
+  }
+  const document = { querySelectorAll: () => [], activeElement: editor }
+  const run = new Function('globalThis', `return (${uploadReadingProbe()})`) as
+    (scope: unknown) => () => unknown
+  const reading = run({ document }).call(null) as { text?: string }
+  assert.equal(reading.text, 'Uploading cover.png…')
+  const settle = new Function('globalThis', `return (${uploadSettleProbe()})`) as
+    (scope: unknown) => (budget: number, baseline: unknown) => Promise<unknown>
+  const probe = settle({ document })
+  const started = Date.now()
+  const answer = probe.call(null, 5_000, { images: [], text }) as Promise<{ settled: boolean; text?: string }>
+  setTimeout(() => { text = 'cover.png' }, 300)
+  const settled = await answer
+  assert.equal(settled.settled, true)
+  assert.equal(settled.text, 'cover.png')
+  assert.ok(Date.now() - started < 2_000, 'the probe waited out its budget after the placeholder went away')
+})
+
+test('an upload watched with settleMs reports the URL the page ended with', async () => {
+  const files = await uploadFixtures()
+  try {
+    const { browser, page } = await started()
+    await browser.snapshot()
+    answerUploadSettle(page, {
+      baseline: { images: [] },
+      settle: { settled: true, images: ['https://cdn.test/cover.png'], text: 'cover.png' },
+    })
+    const report = await browser.upload([files.a], { mode: 'input', target: 'e1', settleMs: 2_000 })
+    assert.equal(report.mode, 'input')
+    assert.deepEqual(report.settle, {
+      settled: true,
+      images: ['https://cdn.test/cover.png'],
+      textChanged: 'cover.png',
+    })
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('an upload still showing a blob: URL is reported as not settled, without failing', async () => {
+  const files = await uploadFixtures()
+  try {
+    const { browser, page } = await started()
+    await browser.snapshot()
+    answerUploadSettle(page, {
+      baseline: { images: ['https://old.test/logo.png'], text: '' },
+      settle: { settled: false, images: ['blob:https://example.test/1'], text: 'Uploading…' },
+    })
+    const report = await browser.upload([files.a], { mode: 'input', target: 'e1', settleMs: 50 })
+    // Reaching the budget is an answer, not a failure: the files are in either way.
+    assert.deepEqual(report.settle, {
+      settled: false,
+      images: ['blob:https://example.test/1'],
+      textChanged: 'Uploading…',
+    })
+    assert.deepEqual(report.files.map(file => file.name), ['cover.png'])
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('an upload asked to watch nothing never asks the page about settling', async () => {
+  const files = await uploadFixtures()
+  try {
+    const { browser, page } = await started()
+    await browser.snapshot()
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'file', multiple: true } } })
+    const report = await browser.upload([files.a], { mode: 'input', target: 'e1' })
+    assert.equal(report.settle, undefined)
+    assert.deepEqual(uploadProbeCalls(page), [], 'a call that watched nothing still asked the page')
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('a settle budget the plugin cannot honour is refused before the page is touched', async () => {
+  const files = await uploadFixtures()
+  try {
+    const { browser, page } = await started()
+    await browser.snapshot()
+    const before = page.cdp.calls.length
+    await assert.rejects(() => browser.upload([files.a], { mode: 'input', target: 'e1', settleMs: -1 }), /settleMs -1/)
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'input', target: 'e1', settleMs: 60_001 }),
+      /settleMs 60001/,
+    )
+    assert.equal(page.cdp.calls.length, before, 'a refused budget still touched the page')
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * Answer the two probes an upload's settle summary asks.
+ *
+ * The baseline probe and the settle probe share their reading half, so the
+ * settle answer is recognised by its own clock expression and checked first; the
+ * file-input probe keeps the answer it would give anyway.
+ * @param page - the fake page to answer on.
+ * @param ui - what the page shows before and after the upload.
+ */
+function answerUploadSettle(
+  page: FakePage,
+  ui: { baseline: { images: string[]; text?: string }; settle: unknown },
+): void {
+  page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => {
+    const source = String(params['functionDeclaration'] ?? '')
+    if (source.includes('Date.now()')) return { result: { value: ui.settle } }
+    if (source.includes('readImages')) return { result: { value: ui.baseline } }
+    return { result: { value: { kind: 'file', multiple: true } } }
+  })
+}
+
+/**
+ * Every call one of the upload's settle probes made, for "was it asked at all".
+ * @param page - the fake page to read.
+ * @returns the calls whose source carries the probes' reading half.
+ */
+function uploadProbeCalls(page: FakePage): Record<string, unknown>[] {
+  return [
+    ...page.cdp.method('Runtime.callFunctionOn').map(call => call.params),
+    ...page.cdp.method('Runtime.evaluate').map(call => call.params),
+  ].filter(params => String(params['functionDeclaration'] ?? params['expression'] ?? '').includes('readImages'))
+}
+
+test('the set probe writes through the prototype setter and dispatches bubbling events', () => {
+  const events: { type: string; bubbles?: boolean }[] = []
+  const writes: string[] = []
+  class FakeEvent {
+    readonly type: string
+    readonly bubbles: boolean | undefined
+    constructor(type: string, init?: { bubbles?: boolean }) {
+      this.type = type
+      this.bubbles = init?.bubbles
+    }
+  }
+  const proto = {}
+  Object.defineProperty(proto, 'value', {
+    get(this: { held?: string }) { return this.held ?? 'old' },
+    set(this: { held?: string }, next: string) { writes.push(next); this.held = next },
+  })
+  // The probe asks the page's own constructor for its prototype descriptor, so
+  // the fake is a constructor whose prototype holds the accessor.
+  function FakeInput(): void {}
+  FakeInput.prototype = proto
+  const view = { HTMLInputElement: FakeInput, HTMLTextAreaElement: FakeInput, Event: FakeEvent }
+  const element = Object.create(proto) as Record<string, unknown>
+  Object.assign(element, {
+    nodeType: 1,
+    tagName: 'INPUT',
+    disabled: false,
+    readOnly: false,
+    ownerDocument: { defaultView: view },
+    getAttribute: () => 'text',
+    dispatchEvent: (event: { type: string; bubbles?: boolean }) => { events.push(event); return true },
+  })
+  const call = new Function(`return (${setValueProbe()})`) as () => (value: string, clear: boolean) => unknown
+  const answer = call().call(element, 'hello', true) as { kind: string; value?: string }
+  assert.deepEqual(answer, { kind: 'set', value: 'hello' })
+  // One write, through the prototype's own setter — not through the instance,
+  // which is where a framework keeps the value it last rendered.
+  assert.deepEqual(writes, ['hello'])
+  assert.deepEqual(
+    events.map(event => ({ type: event.type, bubbles: event.bubbles })),
+    [{ type: 'input', bubbles: true }, { type: 'change', bubbles: true }],
+  )
+  // A second call that does not clear appends to what the field holds.
+  const appended = call().call(element, ' world', false) as { kind: string; value?: string }
+  assert.deepEqual(appended, { kind: 'set', value: 'hello world' })
+})
+
+test('the set probe refuses what it cannot write, and says which element it was', () => {
+  const view = { HTMLInputElement: class {}, HTMLTextAreaElement: class {}, Event: class {} }
+  const build = (tag: string, extra: Record<string, unknown> = {}): Record<string, unknown> => Object.assign({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    disabled: false,
+    readOnly: false,
+    ownerDocument: { defaultView: view },
+    getAttribute: () => null,
+    dispatchEvent: () => true,
+  }, extra)
+  const call = new Function(`return (${setValueProbe()})`) as () => (value: string, clear: boolean) => unknown
+  assert.deepEqual(
+    call().call(build('div')),
+    { kind: 'refused', why: 'not-a-field', detail: 'div' },
+    'a div has no value to set',
+  )
+  assert.deepEqual(
+    call().call(build('input', { getAttribute: () => 'checkbox' })),
+    { kind: 'refused', why: 'not-text-input', detail: 'checkbox' },
+  )
+  assert.deepEqual(call().call(build('input', { disabled: true })), { kind: 'refused', why: 'disabled' })
+  assert.deepEqual(call().call(build('textarea', { readOnly: true })), { kind: 'refused', why: 'readonly' })
+  assert.deepEqual(
+    call().call(build('input')),
+    { kind: 'refused', why: 'no-setter' },
+    'a page without a native value setter is refused rather than silently writing nothing',
+  )
+  // A page that answers something else is not believed.
+  assert.deepEqual(readSetValue({ kind: 'set' }), { kind: 'set', value: '' })
+  assert.deepEqual(readSetValue(undefined), { kind: 'refused', why: 'no-answer' })
+})
+
+/** A fake page that answers the set probe with one verdict. */
+async function setVerdict(verdict: unknown): Promise<{ browser: SessionBrowser; page: FakePage }> {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.callFunctionOn', (params: Record<string, unknown>) => {
+    const source = String(params['functionDeclaration'] ?? '')
+    if (source.includes('getOwnPropertyDescriptor')) return { result: { value: verdict } }
+    return { result: { value: PRESS } }
+  })
+  return { browser, page }
+}
+
+test('mode set writes a field through its own value setter, and presses the key afterwards', async () => {
+  const { browser, page } = await setVerdict({ kind: 'set', value: 'hello' })
+  const report = await browser.type('e1', 'hello', { mode: 'set', key: 'Enter' })
+  assert.deepEqual(report.element, { role: 'textbox', name: 'Email' })
+  // The call carried the text and the clear choice the mode computes.
+  const set = page.cdp.method('Runtime.callFunctionOn')
+    .find(call => String(call.params['functionDeclaration']).includes('getOwnPropertyDescriptor'))
+  assert.deepEqual(set?.params['arguments'], [{ value: 'hello' }, { value: true }])
+  // One key, after the write.
+  assert.deepEqual(
+    page.cdp.method('Input.dispatchKeyEvent').map(call => call.params['key']),
+    ['Enter', 'Enter'],
+  )
+  // Nothing was typed and nothing was pasted: this mode is a setter, not a gesture.
+  assert.deepEqual(page.cdp.method('Input.insertText'), [])
+})
+
+test('mode set appends when clear is false, and clears when the value is empty', async () => {
+  const appended = await setVerdict({ kind: 'set', value: 'old and new' })
+  await appended.browser.type('e1', ' and new', { mode: 'set', clear: false })
+  const first = appended.page.cdp.method('Runtime.callFunctionOn')
+    .find(call => String(call.params['functionDeclaration']).includes('getOwnPropertyDescriptor'))
+  assert.deepEqual(first?.params['arguments'], [{ value: ' and new' }, { value: false }])
+
+  const cleared = await setVerdict({ kind: 'set', value: '' })
+  await cleared.browser.type('e1', '', { mode: 'set' })
+  const second = cleared.page.cdp.method('Runtime.callFunctionOn')
+    .find(call => String(call.params['functionDeclaration']).includes('getOwnPropertyDescriptor'))
+  assert.deepEqual(second?.params['arguments'], [{ value: '' }, { value: true }])
+  assert.deepEqual(cleared.page.cdp.method('Input.insertText'), [], 'an empty set typed something')
+})
+
+test('mode set refuses an element that is not a text field, in the page\'s terms', async () => {
+  const cases: [unknown, RegExp][] = [
+    [{ kind: 'refused', why: 'not-a-field', detail: 'div' }, /is not an <input> or a <textarea> \(div\)/],
+    [{ kind: 'refused', why: 'not-text-input', detail: 'checkbox' }, /is an <input type="checkbox">/],
+    [{ kind: 'refused', why: 'disabled' }, /is disabled/],
+    [{ kind: 'refused', why: 'readonly' }, /is read-only/],
+    [{ kind: 'refused', why: 'no-setter' }, /did not give .* a native value setter/],
+    [{ kind: 'refused', why: 'setter-threw', detail: 'Invalid value' }, /refused the value written to .*: Invalid value/],
+    [undefined, /did not say whether it took the value/],
+  ]
+  for (const [verdict, expected] of cases) {
+    const { browser, page } = await setVerdict(verdict)
+    await assert.rejects(() => browser.type('e1', 'hello', { mode: 'set' }), expected)
+    assert.deepEqual(page.cdp.method('Input.insertText'), [], 'a refused set typed anyway')
+  }
+})
+
+test('mode set without an element is refused before the browser is touched', async () => {
+  const { browser, page } = await started()
+  await assert.rejects(() => browser.type(undefined, 'hello', { mode: 'set' }), /mode "set" needs an element/)
+  assert.deepEqual(page.cdp.method('DOM.focus'), [], 'a refused set focused something')
+})
+
+test('mode set and html are refused together', async () => {
+  const { browser } = await started()
+  await assert.rejects(
+    () => browser.type('e1', 'hello', { mode: 'set', html: '<p>hello</p>' }),
+    /html without mode: "paste"/,
+  )
+})
+
+test('a paste with markup and no value pastes the markup\'s own words', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'handled' } }
+    return { result: { value: 'evaluated' } }
+  })
+  const report = await browser.type('e1', '', { mode: 'paste', html: '<h2>Title</h2><p>bold &amp; italic</p>' })
+  assert.deepEqual(report.element, { role: 'textbox', name: 'Email' })
+  // The plain-text half is the markup's words with its blocks on their own
+  // lines, which is what an editor that takes only text will insert.
+  const paste = page.cdp.method('Runtime.evaluate')
+    .map(call => String(call.params['expression']))
+    .find(expression => expression.includes('ClipboardEvent'))
+  assert.ok(paste !== undefined, 'the call did not offer the page a paste')
+  assert.ok(paste.includes(JSON.stringify('Title\nbold & italic')), 'the plain-text half was not the markup\'s words')
+  assert.ok(paste.includes('text/html'))
+})
+
+test('a typed write the page dropped is retried as a paste, and the catch is reported', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  // The controlled-editor shape: the typed characters are gone by the time the
+  // page settles, while the paste the retry offers is committed by its model.
+  answerReadback(
+    page,
+    { length: 0, sample: '' }, { length: 0, sample: '' },
+    { length: 0, sample: '' }, { length: 7, sample: 'a@b.c' },
+  )
+  // An empty field is `empty`, not `unchanged`, so this one does not fall back:
+  // it is the shape the readback already explains, and the paste would produce
+  // the same nothing. The next test is the one that does.
+  const first = await browser.type('e1', 'a@b.c')
+  assert.equal(first.readback?.empty, true)
+  assert.equal(first.fellBackTo, undefined)
+
+  answerReadback(
+    page,
+    { length: 5, sample: 'draft' }, { length: 5, sample: 'draft' },
+    { length: 5, sample: 'draft' }, { length: 5, sample: 'a@b.c' },
+  )
+  const report = await browser.type('e1', 'a@b.c')
+  assert.equal(report.fellBackTo, 'paste')
+  assert.deepEqual(report.readback, { beforeLength: 5, afterLength: 5, empty: false, unchanged: false })
+  assert.ok(
+    page.cdp.method('Runtime.evaluate').some(call => String(call.params.expression).includes('ClipboardEvent')),
+    'the retry was not a paste',
+  )
 })
 

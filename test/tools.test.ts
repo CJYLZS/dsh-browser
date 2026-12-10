@@ -9,8 +9,8 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actionText, changedText, changesText, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, uploadText, waitBudget, waitCondition, waitText } from '../src/tools/index.ts'
-import type { ActionReport, TabSummary } from '../src/browser/session-browser.ts'
+import { actionText, changedText, changesText, clipAttribute, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, uploadText, waitBudget, waitCondition, waitText, wholePixels } from '../src/tools/index.ts'
+import type { ActionReport, TabSummary, WaitValue } from '../src/browser/session-browser.ts'
 import type { ImageRef } from '../src/tools/attach.ts'
 
 /** The image reference a fake attachment store hands back. */
@@ -131,6 +131,21 @@ test('an obstruction that has a ref names it, so the next call can aim at it', (
     obstructed: { role: 'generic', name: 'Say something', ref: 'e7' },
   }), TABS)
   assert.match(text, /received by generic "Say something" \[ref=e7\]/)
+})
+
+test('a forced hover says where the pointer went, because a hover is not a press', () => {
+  // The sentence is the same fact as a click's obstruction, read as the gesture
+  // that was actually made: "the click was received by" would describe a press
+  // this call never sent.
+  const text = actionText('Moved the pointer over button "Add"', report({
+    element: { role: 'button', name: 'Add' },
+    obstructed: { role: 'generic', name: 'Floating menu', ref: 'e7' },
+  }), TABS, 'The pointer went to')
+  assert.match(
+    text,
+    /\nThe pointer went to generic "Floating menu" \[ref=e7\], which is over the element the ref named\./,
+  )
+  assert.doesNotMatch(text, /click was received/)
 })
 
 test('a write that came back empty warns that a controlled editor may have dropped it', () => {
@@ -256,6 +271,27 @@ test('a wait that matched several elements says a click on them would be refused
   assert.match(text, /ambiguous/)
 })
 
+test('a wait that was given an index does not call the locator ambiguous', () => {
+  // Several matches are not a problem when the caller already said which one:
+  // telling it to narrow a locator that named exactly one element would send it
+  // looking for a mistake it did not make.
+  const value: WaitValue = {
+    matched: true, waitedMs: 1_000, url: 'https://example.test/form', title: 'Form',
+    element: { role: 'button', name: 'Start' }, matches: 3, tabs: TABS,
+  }
+  const text = waitText({ role: 'button', name: 'Start', index: 1 }, value)
+  assert.match(text, /^Waited 1\.0 s — button "Start" is on the page\./)
+  assert.doesNotMatch(text, /ambiguous/)
+  // A timeout still says which position was asked for, and how many matched —
+  // "nothing matched" alone would blame the page for the caller's index.
+  const timedOut = waitText({ role: 'button', name: 'Start', index: 1 }, {
+    matched: false, waitedMs: 5_000, url: 'https://example.test/form', title: 'Form',
+    matches: 3, tabs: TABS,
+  })
+  assert.match(timedOut, /nothing matched button "Start" at index 1/)
+  assert.match(timedOut, /3 matched, so this index names none of them/)
+})
+
 test('a wait that ran out of time says so and points at the snapshot', () => {
   const text = waitText({ text: 'ready' }, {
     matched: false, waitedMs: 10_000, url: 'https://example.test/form', title: 'Form', tabs: TABS,
@@ -300,6 +336,115 @@ test('a wait on an address and a fixed wait each say what they waited for', () =
   )
 })
 
+test('a wait for something to be gone says it is gone, or that it is still there', () => {
+  const gone = waitText({ text: '![Uploading image]', absent: true }, {
+    matched: true, waitedMs: 1_200, url: 'https://example.test/post', title: 'Post',
+    matches: 0, tabs: TABS,
+  })
+  assert.match(gone, /^Waited 1\.2 s — text "!\[Uploading image\]" is gone\./)
+  const still = waitText({ text: '![Uploading image]', absent: true }, {
+    matched: false, waitedMs: 5_000, url: 'https://example.test/post', title: 'Post',
+    matches: 1, element: { role: 'generic', name: '![Uploading image]' }, tabs: TABS,
+  })
+  assert.match(
+    still,
+    /^Waited 5\.0 s and text "!\[Uploading image\]" is still there \(1 match still there\)/,
+  )
+  assert.match(still, /browser_snapshot/)
+  // An indexed wait is gone when that position is, even while the locator still
+  // answers elsewhere; the count says the page is not empty.
+  const indexed = waitText({ role: 'button', name: 'Save', index: 2, absent: true }, {
+    matched: true, waitedMs: 300, url: 'https://example.test/post', title: 'Post',
+    matches: 2, tabs: TABS,
+  })
+  assert.match(indexed, /button "Save" at index 2 is gone \(2 matches remain, none at that index\)/)
+})
+
+test('a wait for something to be hidden says whether it is still drawn', () => {
+  const hidden = waitText({ selector: '#veil', hidden: true }, {
+    matched: true, waitedMs: 800, url: 'https://example.test/post', title: 'Post',
+    matches: 1, tabs: TABS,
+  })
+  assert.match(hidden, /^Waited 0\.8 s — selector "#veil" is hidden\./)
+  const drawn = waitText({ selector: '.toast', hidden: true }, {
+    matched: false, waitedMs: 2_000, url: 'https://example.test/post', title: 'Post',
+    matches: 2, visible: 1, tabs: TABS,
+  })
+  assert.match(drawn, /selector "\.toast" is still visible \(1 of 2 matches still visible\)/)
+  assert.match(drawn, /browser_snapshot/)
+})
+
+test('a wait for an attribute says the value the page has', () => {
+  const done = waitText(
+    { role: 'image', name: 'photo', attribute: 'src', pattern: '^https://' },
+    {
+      matched: true, waitedMs: 2_400, url: 'https://example.test/post', title: 'Post',
+      element: { role: 'image', name: 'photo' }, matches: 1,
+      attributeValue: 'https://cdn.example.test/photo.jpg', tabs: TABS,
+    },
+  )
+  assert.match(done, /^Waited 2\.4 s — image "photo" has src = "https:\/\/cdn\.example\.test\/photo\.jpg"\./)
+  const waiting = waitText(
+    {
+      role: 'image',
+      name: 'photo',
+      attribute: 'src',
+      pattern: '^https://',
+      notPattern: '^(blob:|data:)',
+    },
+    {
+      matched: false, waitedMs: 5_000, url: 'https://example.test/post', title: 'Post',
+      matches: 1, attributeValue: 'blob:https://example.test/abc', tabs: TABS,
+    },
+  )
+  assert.match(waiting, /still has src = "blob:https:\/\/example\.test\/abc"/)
+  // The value alone does not say what was wrong with it, and the reader of the
+  // result may not be the caller that wrote the pattern.
+  assert.match(waiting, /it was waiting for a value matching "\^https:\/\/" and not matching "\^\(blob:\|data:\)"/)
+  // A missing attribute has no value to print, and saying so is the honest form.
+  const missing = waitText(
+    { role: 'image', name: 'photo', attribute: 'src', notPattern: '^blob:' },
+    {
+      matched: false, waitedMs: 5_000, url: 'https://example.test/post', title: 'Post',
+      matches: 1, tabs: TABS,
+    },
+  )
+  assert.match(missing, /still has no src attribute/)
+  // An index the locator never reached is not "an element without the
+  // attribute" — there is no element to have one.
+  const unreached = waitText(
+    { selector: '.thumb', index: 3, attribute: 'src', pattern: '^https://' },
+    {
+      matched: false, waitedMs: 100, url: 'https://example.test/post', title: 'Post',
+      matches: 2, tabs: TABS,
+    },
+  )
+  assert.match(unreached, /selector "\.thumb" has no element at index 3 \(2 matches\)/)
+})
+
+test('a wait for an attribute can say which of several matches it found', () => {
+  const one = waitText(
+    { selector: '.thumb', attribute: 'src', pattern: '^https://' },
+    {
+      matched: true, waitedMs: 400, url: 'https://example.test/post', title: 'Post',
+      element: { role: 'image', name: '' }, matches: 3,
+      attributeValue: 'https://cdn.example.test/1.jpg', tabs: TABS,
+    },
+  )
+  assert.match(one, /image has src = "https:\/\/cdn\.example\.test\/1\.jpg" \(one of 3 matches\)/)
+})
+
+test('a very long attribute value is quoted only in part', () => {
+  // A data: URL is a legal `src` and can be hundreds of kilobytes; the value is
+  // there to explain a timeout, not to be the whole payload.
+  const long = `data:image/png;base64,${'A'.repeat(500)}`
+  const cut = clipAttribute(long)
+  assert.equal(cut.length, 201)
+  assert.equal(cut.endsWith('…'), true)
+  assert.equal(clipAttribute('https://cdn.example.test/1.jpg'), 'https://cdn.example.test/1.jpg')
+  assert.equal(clipAttribute(''), '')
+})
+
 test('a fixed wait is given its own length as the budget', () => {
   // `browser_wait({ time: 19000 })` used to be refused by a budget it never
   // mentioned: the default 10 s. `time` and `timeoutMs` are one budget, so a
@@ -311,6 +456,23 @@ test('a fixed wait is given its own length as the budget', () => {
   assert.deepEqual(waitCondition({ time: 19_000 }), { timeMs: 19_000 })
 })
 
+test('a fixed wait carries its own time through unchanged, every time', () => {
+  // The measured report was `"time" must be an integer` on `{ time: 2500 }`,
+  // then a pass on the identical retry. Nothing in this path can do that: the
+  // number is read, never rounded, never converted, and the caller's arguments
+  // are not written back to — so a second call with the same object can only
+  // produce the same answer.
+  const args = { time: 2_500 }
+  const first = waitCondition(args)
+  const second = waitCondition(args)
+  assert.deepEqual(first, { timeMs: 2_500 })
+  assert.deepEqual(second, first)
+  assert.equal(first.timeMs, 2_500)
+  assert.equal(Number.isInteger(first.timeMs), true)
+  assert.equal(waitBudget(args), 2_500)
+  assert.deepEqual(args, { time: 2_500 }, 'a wait wrote back into the caller\'s arguments')
+})
+
 test('a fixed wait that outlasts a budget it was given is still refused', () => {
   // The two numbers being one budget is why the conflict is worth naming: a wait
   // that would be cut off before its own end reports a timeout that never was.
@@ -320,6 +482,88 @@ test('a fixed wait that outlasts a budget it was given is still refused', () => 
   )
   // A derived budget is a budget like any other, so the wait cap still holds.
   assert.throws(() => waitCondition({ time: 31_000 }), /waits at most 30000 ms/)
+})
+
+test('a wait for an element state needs the element and stands alone', () => {
+  // `absent`, `hidden`, `enabled` and `attribute` are questions about the
+  // element a locator names, not conditions of their own: without an element
+  // there is nothing to ask, and beside `url` or `time` the call is asking for
+  // two different things at once.
+  assert.throws(() => waitCondition({ absent: true }), /absent without an element to wait for/)
+  assert.throws(() => waitCondition({ hidden: true }), /hidden without an element to wait for/)
+  assert.throws(() => waitCondition({ enabled: true }), /enabled without an element to wait for/)
+  assert.throws(() => waitCondition({ attribute: 'src' }), /attribute without an element to wait for/)
+  for (const state of [{ absent: true }, { hidden: true }, { attribute: 'src' }]) {
+    assert.throws(
+      () => waitCondition({ text: 'Send', ...state, url: 'ready' }),
+      /together with url or time/,
+    )
+    assert.throws(
+      () => waitCondition({ text: 'Send', ...state, time: 10 }),
+      /together with url or time/,
+    )
+  }
+  // Two states are two questions about one element. A wait that silently picked
+  // one would report the page as ready while the other was still pending.
+  assert.throws(
+    () => waitCondition({ text: 'Send', absent: true, hidden: true }),
+    /more than one element state \(absent, hidden\)/,
+  )
+  assert.throws(
+    () => waitCondition({ text: 'Send', enabled: true, attribute: 'src' }),
+    /more than one element state \(enabled, attribute\)/,
+  )
+})
+
+test('a wait pattern belongs to an attribute, and has to parse before the wait starts', () => {
+  assert.throws(
+    () => waitCondition({ text: 'Send', pattern: '^https://' }),
+    /pattern without attribute/,
+  )
+  assert.throws(
+    () => waitCondition({ text: 'Send', notPattern: '^(blob:|data:)' }),
+    /notPattern without attribute/,
+  )
+  assert.throws(() => waitCondition({ text: 'Send', attribute: '' }), /empty attribute name/)
+  // A pattern that never parsed is a mistake in the question, and learning it
+  // after the budget ran out would report a timeout that never was.
+  assert.throws(
+    () => waitCondition({ text: 'Send', attribute: 'src', pattern: '(' }),
+    /pattern "\(", which is not a valid regular expression/,
+  )
+  assert.throws(
+    () => waitCondition({ text: 'Send', attribute: 'src', notPattern: '[' }),
+    /notPattern "\[", which is not a valid regular expression/,
+  )
+})
+
+test('a wait for an element state builds the condition the browser reads', () => {
+  assert.deepEqual(waitCondition({ text: 'Uploading', absent: true }), {
+    locator: { text: 'Uploading' },
+    absent: true,
+  })
+  assert.deepEqual(waitCondition({ role: 'img', name: 'photo', index: 1, hidden: true }), {
+    locator: { role: 'img', name: 'photo', index: 1 },
+    hidden: true,
+  })
+  const changed = waitCondition({
+    selector: '#shot',
+    attribute: 'src',
+    pattern: '^https://',
+    notPattern: '^(blob:|data:)',
+  })
+  assert.equal(changed.attribute?.name, 'src')
+  assert.equal(changed.attribute?.pattern?.test('https://cdn.example.test/1.jpg'), true)
+  assert.equal(changed.attribute?.pattern?.test('blob:https://example.test/1'), false)
+  assert.equal(changed.attribute?.notPattern?.test('blob:https://example.test/1'), true)
+  assert.equal(changed.attribute?.notPattern?.test('https://cdn.example.test/1.jpg'), false)
+  // An attribute on its own only has to exist; no rule is invented for it.
+  assert.deepEqual(waitCondition({ text: 'Send', attribute: 'data-state' }), {
+    locator: { text: 'Send' },
+    attribute: { name: 'data-state' },
+  })
+  // `false` is how a caller leaves a state out, the same as it does for enabled.
+  assert.deepEqual(waitCondition({ text: 'Send', absent: false }), { locator: { text: 'Send' } })
 })
 
 test('a wait result carries what the page changed while it waited', () => {
@@ -544,6 +788,20 @@ test('a capture that was inlined says so, and one that was not says nothing abou
   assert.match(shotText({}, { ...value, image: REF }), /The image itself is attached\./)
 })
 
+test('a fractional capture size becomes the whole pixel the result schema can hold', () => {
+  // Measured 2026-12-10 on Windows at 125% scaling: 1236.6667 × 1225.3333 CSS
+  // pixels, which the harness refused as `"value.width" must be an integer`.
+  assert.equal(wholePixels(1236.6667), 1237)
+  assert.equal(wholePixels(1225.3333), 1225)
+  // Never negative and never NaN: an output schema that says integer accepts
+  // neither, and a picture has no half or negative pixel.
+  assert.equal(wholePixels(-0.4), 0)
+  assert.equal(wholePixels(Number.NaN), 0)
+  assert.equal(wholePixels(Number.POSITIVE_INFINITY), 0)
+  assert.equal(wholePixels(0), 0)
+  assert.equal(Number.isInteger(wholePixels(2.5)), true)
+})
+
 test('an inlined capture renders as the sentence and the image block beside it', () => {
   const blocks = shotBlocks({}, {
     path: 'C:\\shots\\shot-1.jpg',
@@ -643,6 +901,50 @@ test('an upload with no named element reads as a pasted file rather than as a mi
   })
   assert.match(text, /^Uploaded 1 file with mode "paste":/)
   assert.doesNotMatch(text, /the element/)
+})
+
+test('a write that was retried as a paste says so', () => {
+  const text = actionText('Typed "a@b.c" into textbox "Email"', report({
+    element: { role: 'textbox', name: 'Email' },
+    fellBackTo: 'paste',
+  }), TABS)
+  assert.match(text, /The field dropped the typed characters, so the same text was pasted instead \(fell back to paste\)\./)
+})
+
+test('an upload watched with settleMs says what the page settled on', () => {
+  const settled = uploadText({
+    ...report({ changed: ['dom'] }),
+    mode: 'input',
+    files: [{ name: 'cover.png', path: 'C:\\work\\cover.png', mime: 'image/png', bytes: 2048 }],
+    settle: { settled: true, images: ['https://cdn.test/cover.png'], textChanged: 'cover.png' },
+    tabs: TABS,
+  })
+  assert.match(settled, /The page settled on a result\./)
+  assert.match(settled, /Its new image URL\(s\): "https:\/\/cdn\.test\/cover\.png"\./)
+  assert.match(settled, /The editor now reads "cover\.png"\./)
+
+  // A page that never converged is reported with what it was still showing —
+  // that is the difference between "the upload failed" and "it is still running".
+  const unsettled = uploadText({
+    ...report(),
+    mode: 'paste',
+    files: [{ name: 'cover.png', path: 'C:\\work\\cover.png', mime: 'image/png', bytes: 2048 }],
+    settle: { settled: false, images: ['blob:https://example.test/1'] },
+    tabs: TABS,
+  })
+  assert.match(unsettled, /did not settle within the budget/)
+  assert.match(unsettled, /"blob:https:\/\/example\.test\/1"/)
+  assert.doesNotMatch(unsettled, /settled on a result/)
+})
+
+test('an upload that watched nothing says nothing about settling', () => {
+  const text = uploadText({
+    ...report(),
+    mode: 'input',
+    files: [{ name: 'cover.png', path: 'C:\\work\\cover.png', mime: 'image/png', bytes: 2048 }],
+    tabs: TABS,
+  })
+  assert.doesNotMatch(text, /settle/)
 })
 
 test('an evaluated result carries a dialog the page opened while it ran', () => {

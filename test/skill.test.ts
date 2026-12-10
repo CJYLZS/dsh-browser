@@ -72,10 +72,11 @@ function mentionedRecipes(): string[] {
 test('the guidance describes the tools that exist, not only the first few', () => {
   const skill = parseSkillFile(SHIPPED)
   // The count in the opening paragraph is prose, and prose goes stale: it said
-  // "six tools" for two rounds after the seventh arrived, and "eight" once the
-  // ninth did, and "nine" until `browser_upload` was added.
-  assert.match(skill.content, /Ten tools drive it/um)
-  for (const tool of ['browser_snapshot', 'browser_click', 'browser_type', 'browser_upload', 'browser_evaluate', 'browser_wait', 'browser_console', 'browser_screenshot', 'browser_tabs']) {
+  // "six tools" for two rounds after the seventh arrived, "eight" once the
+  // ninth did, "nine" until `browser_upload` was added, and "ten" until
+  // `browser_hover` was added.
+  assert.match(skill.content, /Eleven tools drive it/um)
+  for (const tool of ['browser_snapshot', 'browser_click', 'browser_hover', 'browser_type', 'browser_upload', 'browser_evaluate', 'browser_wait', 'browser_console', 'browser_screenshot', 'browser_tabs']) {
     assert.match(skill.content, new RegExp(tool, 'u'), `the guidance never mentions ${tool}`)
   }
 })

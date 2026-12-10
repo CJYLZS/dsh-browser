@@ -39,6 +39,20 @@ export interface Locator {
   readonly text?: string
   /** CSS selector resolved against the document, for what the tree cannot name. */
   readonly selector?: string
+  /**
+   * Which of the matching elements to use, counting from 0.
+   *
+   * It is the alternative to a CSS hack — `:last-of-type` names a position by
+   * the DOM's own accident rather than by the order the caller was shown — and
+   * the order is the one a refusal lists, so the number beside the candidate a
+   * caller wants is the number it passes.
+   *
+   * Without it nothing changes: several matches are still refused rather than
+   * silently choosing one, because choosing for the caller is the behaviour this
+   * module exists to avoid. With it, the caller has already said which one it
+   * means, and only a number no candidate answers with is an error.
+   */
+  readonly index?: number
 }
 
 /** One element a locator could mean, with what tells it from the others. */
@@ -72,15 +86,25 @@ const TRAIL_DEPTH = 3
 const AMBIGUOUS_MAX = 10
 
 /**
- * How a caller's locator is named in a message.
+ * Roles whose `value` is text a reader would call what the control says.
  *
- * It quotes the locator rather than the element, because the element is what
- * the caller could not name — a message that answered with the element's own
- * role and name would read as though the question had been understood.
+ * The tree reports what a field holds in `value` rather than in `name`, and a
+ * snapshot prints it (`value="…"`), so these are the roles whose value a `text`
+ * locator has to read. Deliberately not every role that carries a value: a
+ * checkbox's `true` or a slider's `50` is state, not words, and matching those
+ * would turn a text search into a state search nobody asked for.
+ */
+const TEXT_VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton'])
+
+/**
+ * How a caller's locator is named in a message, without its index.
+ *
+ * Split from {@link describeLocator} so the errors that report an index can say
+ * it once, in their own sentence, instead of printing it twice.
  * @param locator - what the caller asked for.
  * @returns the locator as a short phrase.
  */
-export function describeLocator(locator: Locator): string {
+function locatorPhrase(locator: Locator): string {
   if (locator.selector !== undefined) return `selector ${JSON.stringify(locator.selector)}`
   if (locator.text !== undefined) return `text ${JSON.stringify(locator.text)}`
   if (locator.role !== undefined) {
@@ -89,6 +113,22 @@ export function describeLocator(locator: Locator): string {
       : `${locator.role} ${JSON.stringify(locator.name)}`
   }
   return 'the given locator'
+}
+
+/**
+ * How a caller's locator is named in a message.
+ *
+ * It quotes the locator rather than the element, because the element is what
+ * the caller could not name — a message that answered with the element's own
+ * role and name would read as though the question had been understood. An index
+ * is part of the question, so a refusal that left it out would be describing a
+ * different call than the one that was made.
+ * @param locator - what the caller asked for.
+ * @returns the locator as a short phrase.
+ */
+export function describeLocator(locator: Locator): string {
+  const phrase = locatorPhrase(locator)
+  return locator.index === undefined ? phrase : `${phrase} at index ${String(locator.index)}`
 }
 
 /** Whether a locator asks the accessibility tree anything, rather than CSS. */
@@ -136,13 +176,24 @@ function trailOf(node: AxNode, parents: ReadonlyMap<string, AxNode>): string[] {
 
 /**
  * Whether one node answers a locator.
+ *
+ * `text` also reads a field's value, because that is what the field says: the
+ * accessibility tree reports a `<textarea>`'s content as `value` rather than as
+ * a name or a text run, and a snapshot prints it as `value="…"` — so without
+ * this a caller could read a comment box's text in a snapshot and still not name
+ * it or wait for it to change. Only the roles that carry text this way are
+ * asked; a checkbox's or a slider's value is not something a reader would call
+ * its words.
  * @param node - the node to test.
  * @param locator - what the caller asked for.
  * @returns whether this node is a candidate.
  */
 function matches(node: AxNode, locator: Locator): boolean {
   if (locator.text !== undefined) {
-    return nameOf(node).toLowerCase().includes(locator.text.toLowerCase())
+    const needle = locator.text.toLowerCase()
+    if (nameOf(node).toLowerCase().includes(needle)) return true
+    return TEXT_VALUE_ROLES.has(roleOf(node).toLowerCase())
+      && valueOf(node).toLowerCase().includes(needle)
   }
   if (locator.role !== undefined) {
     if (roleOf(node).toLowerCase() !== locator.role.toLowerCase()) return false
@@ -158,6 +209,18 @@ function textOf(value: unknown): string {
   if (typeof value === 'string') return value
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   return ''
+}
+
+/**
+ * What a field holds, as the tree reports it.
+ *
+ * The same reading the snapshot prints as `value=…`, so what a caller can read
+ * there is what a `text` locator can match here.
+ * @param node - the node to read.
+ * @returns the node's value, or an empty string when it reports none.
+ */
+function valueOf(node: AxNode): string {
+  return textOf(node.value?.value)
 }
 
 /**
@@ -285,6 +348,59 @@ export function locateMissError(locator: Locator): Error {
 }
 
 /**
+ * The candidate a locator's `index` names.
+ *
+ * The index is read against the candidate list in the order a refusal prints
+ * it, so a caller that saw the list can pass the number beside the line it
+ * meant. A value that cannot be an index — a fraction, a negative number —
+ * names nothing here; the refusal built by {@link locateIndexError} says why.
+ * @param candidates - every candidate the locator answered with, in listing order.
+ * @param locator - what the caller asked for, for its index.
+ * @returns the candidate at that index, or `undefined` when the index names none.
+ */
+export function indexedCandidate(candidates: readonly Located[], locator: Locator): Located | undefined {
+  const index = locator.index
+  if (index === undefined || !Number.isInteger(index) || index < 0) return undefined
+  return candidates[index]
+}
+
+/**
+ * The error a locator gets when its index names no candidate.
+ *
+ * It carries the two facts the caller needs to correct itself — how many
+ * elements answered, and which index it asked for — because a bare "not found"
+ * would send it to a snapshot when the answer is one line up the refusal it has
+ * already been shown. The index is also refused when it is not a whole
+ * non-negative number at all; that is a malformed question rather than an
+ * out-of-range one, and the two read differently.
+ * @param locator - what the caller asked for.
+ * @param matches - how many elements the locator answered with.
+ * @returns the error to throw.
+ */
+export function locateIndexError(locator: Locator, matches: number): Error {
+  const index = locator.index ?? -1
+  const count = `${String(matches)} element${matches === 1 ? '' : 's'}`
+  const available = matches === 0
+    ? 'it matches nothing'
+    : matches === 1
+      ? 'it matches 1 element, which is at index 0'
+      : `it matches ${count}, which are at indexes 0 to ${String(matches - 1)}`
+  if (!Number.isInteger(index) || index < 0) {
+    return new Error(
+      `dsh-browser: ${locatorPhrase(locator)} was given index ${String(index)}, which is not an index; `
+      + `indexes are 0-based whole numbers, and ${available}`,
+    )
+  }
+  return new Error(
+    matches === 0
+      ? `dsh-browser: ${locatorPhrase(locator)} has no element at index ${String(index)}: ${available}. `
+        + 'Check the locator, or call browser_snapshot and act on a ref'
+      : `dsh-browser: ${locatorPhrase(locator)} has no element at index ${String(index)}: ${available}. `
+        + 'Give one of those indexes, narrow the locator, or call browser_snapshot and act on a ref',
+  )
+}
+
+/**
  * The error a locator gets when the page has several elements that answer it.
  *
  * The candidates are listed whether or not there are many, because the caller's
@@ -316,12 +432,13 @@ export function locateAmbiguousError(
   // A caller told to narrow by name cannot use that advice when no candidate has
   // a name: measured 2026-09-29 on a shadow-DOM page whose two icon buttons read
   // identically, where every line was a duplicate of the last and the only way
-  // in was a ref. The ref is the one fact each line can still carry.
+  // in was a ref. The ref is the one fact each line can still carry — and the
+  // index is the second, because the list is in the order an index counts.
   const nameless = candidates.every(candidate => candidate.name === '')
   const advice = nameless
-    ? 'None of them has an accessible name, so a name cannot tell them apart: '
-      + 'call browser_snapshot and act on the ref of the one you mean.'
-    : 'Narrow it with a name that is unique, or call browser_snapshot and act on the ref of the one you mean.'
+    ? 'None of them has an accessible name, so a name cannot tell them apart: pass index to pick one of them, '
+      + 'or call browser_snapshot and act on the ref of the one you mean.'
+    : 'Narrow it with a name that is unique, pass index to pick one of them, or call browser_snapshot and act on the ref of the one you mean.'
   return new Error(
     `dsh-browser: ${describeLocator(locator)} matches ${String(candidates.length)} elements:`
     + `${lines.join('')}\n${advice}`,

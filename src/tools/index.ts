@@ -41,7 +41,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { cancelable } from '../browser/cancel.ts'
-import type { Locator } from '../browser/locate.ts'
+import { describeLocator, type Locator } from '../browser/locate.ts'
 import type { ElementTarget } from '../browser/session-browser.ts'
 import type { BrowserPool } from '../browser/pool.ts'
 import { formatPageInfo } from '../browser/page-info.ts'
@@ -55,6 +55,7 @@ import type {
   SessionBrowser,
   TabSummary,
   UploadReport,
+  UploadSettle,
   WaitCondition,
 } from '../browser/session-browser.ts'
 import { describeBytes } from '../browser/upload.ts'
@@ -258,6 +259,19 @@ export interface WaitValue {
    * that separates "the page has not enabled it yet" from "it never appeared".
    */
   readonly disabled?: number
+  /**
+   * How many of the matched elements are still drawn, when the wait asked for
+   * them to be hidden and they were not — the fact that separates "still on
+   * screen" from "the page never had it".
+   */
+  readonly visible?: number
+  /**
+   * The attribute value the page reported, for a wait that asked about one.
+   * Absent means the page says the attribute is not set. Cut when very long: a
+   * `data:` URL is an attribute value like any other, and quoting a whole one
+   * into the conversation would spend the context the wait was meant to save.
+   */
+  readonly attributeValue?: string
   /** What the page changed while the wait ran. */
   readonly changes?: readonly DomChange[]
   /** How many further changes were seen and are not itemised here. */
@@ -267,7 +281,38 @@ export interface WaitValue {
 }
 
 /**
+ * The element a wait named, phrased so a sentence can add its own verb.
+ * @param args - the call's arguments.
+ * @param options - `dropIndex` when the sentence says the index itself.
+ * @returns the locator phrase with its index, or a neutral stand-in.
+ */
+function locatorSubject(args: {
+  readonly role?: string
+  readonly name?: string
+  readonly text?: string
+  readonly selector?: string
+  readonly index?: number
+}, options: { readonly dropIndex?: boolean } = {}): string {
+  let phrase = 'the element'
+  if (args.text !== undefined) phrase = `text ${JSON.stringify(args.text)}`
+  else if (args.selector !== undefined) phrase = `selector ${JSON.stringify(args.selector)}`
+  else if (args.role !== undefined) {
+    phrase = args.name === undefined
+      ? `role ${JSON.stringify(args.role)}`
+      : `${args.role} ${JSON.stringify(args.name)}`
+  }
+  return options.dropIndex === true || args.index === undefined
+    ? phrase
+    : `${phrase} at index ${String(args.index)}`
+}
+
+/**
  * The condition a wait was for, in the words its caller wrote it in.
+ *
+ * An element state is part of the phrase, because the question is not "is this
+ * element there" any more: "text "Uploading" to be gone" and "selector "#shot"
+ * to have src matching "^https://"" are what the caller asked, and a progress
+ * label or a timeout that dropped the state would describe a different wait.
  * @param args - the call's arguments.
  * @returns a short phrase naming what was waited for.
  */
@@ -276,19 +321,48 @@ function waitedFor(args: {
   readonly name?: string
   readonly text?: string
   readonly selector?: string
+  readonly index?: number
   readonly url?: string
   readonly time?: number
+  readonly absent?: boolean
+  readonly hidden?: boolean
+  readonly attribute?: string
+  readonly pattern?: string
+  readonly notPattern?: string
 }): string {
-  if (args.text !== undefined) return `text ${JSON.stringify(args.text)}`
-  if (args.selector !== undefined) return `selector ${JSON.stringify(args.selector)}`
+  if (args.text !== undefined || args.selector !== undefined || args.role !== undefined) {
+    const subject = locatorSubject(args)
+    if (args.absent === true) return `${subject} to be gone`
+    if (args.hidden === true) return `${subject} to be hidden`
+    if (args.attribute !== undefined) {
+      const rules = [
+        args.pattern === undefined ? '' : `matching ${JSON.stringify(args.pattern)}`,
+        args.notPattern === undefined ? '' : `not matching ${JSON.stringify(args.notPattern)}`,
+      ].filter(rule => rule !== '').join(' and ')
+      return `${subject} to have ${args.attribute}${rules === '' ? '' : ` ${rules}`}`
+    }
+    return subject
+  }
   if (args.url !== undefined) return `the address ${JSON.stringify(args.url)}`
   if (args.time !== undefined) return 'anything (a fixed wait)'
-  if (args.role !== undefined) {
-    return args.name === undefined
-      ? `role ${JSON.stringify(args.role)}`
-      : `${args.role} ${JSON.stringify(args.name)}`
-  }
   return 'anything'
+}
+
+/**
+ * Longest attribute value a wait result quotes before cutting it.
+ *
+ * A `data:` URL is an attribute value like any other, and quoting a whole one
+ * into the conversation would spend more context than the wait saved.
+ */
+const ATTRIBUTE_VALUE_MAX = 200
+
+/**
+ * One attribute value, short enough to carry in a conversation.
+ * @param value - what the page said the attribute holds.
+ * @returns the value, cut with an ellipsis when it is very long.
+ */
+export function clipAttribute(value: string): string {
+  return value.length > ATTRIBUTE_VALUE_MAX ? `${value.slice(0, ATTRIBUTE_VALUE_MAX)}…` : value
 }
 
 /**
@@ -301,6 +375,14 @@ function waitedFor(args: {
  * the snapshot for what the page says now, and carries the changes the page made
  * while the caller was waiting: "nothing matched" alone sends a model to guess
  * between "still starting" and "this page will never do it".
+ *
+ * The element states read as their own sentences rather than as "matched": "a
+ * placeholder is gone" and "a placeholder is still there (2 matched)" are the
+ * two answers this feature exists to tell apart, and the timeout says which one
+ * the page is giving. A hidden wait also says how many matches are still drawn,
+ * and an attribute wait prints the value the page actually has, because "the
+ * pattern did not match" without the value sends the caller to the element when
+ * the attribute was the fact being waited for.
  * @param args - the call's arguments.
  * @param value - what the wait found.
  * @returns the text block a tool result renders.
@@ -312,15 +394,79 @@ export function waitText(
     readonly text?: string
     readonly selector?: string
     readonly enabled?: boolean
+    readonly absent?: boolean
+    readonly hidden?: boolean
+    readonly attribute?: string
+    readonly pattern?: string
+    readonly notPattern?: string
     readonly url?: string
     readonly time?: number
+    readonly index?: number
   },
   value: WaitValue,
 ): string {
   const seconds = `${(value.waitedMs / 1_000).toFixed(1)} s`
   const title = value.title === '' ? '' : ` — ${JSON.stringify(value.title)}`
   let head: string
-  if (!value.matched) {
+  if (args.absent === true) {
+    const subject = locatorSubject(args)
+    if (value.matched) {
+      const others = args.index !== undefined && value.matches !== undefined && value.matches > 0
+        ? ` (${plural(value.matches, '1 match', `${String(value.matches)} matches`)} remain, none at that index)`
+        : ''
+      head = `Waited ${seconds} — ${subject} is gone${others}`
+    } else {
+      const still = value.matches === undefined
+        ? ''
+        : ` (${plural(value.matches, '1 match', `${String(value.matches)} matches`)} still there)`
+      head = `Waited ${seconds} and ${subject} is still there${still}`
+        + '; take a browser_snapshot to see what the page says now'
+    }
+  } else if (args.hidden === true) {
+    const subject = locatorSubject(args)
+    if (value.matched) {
+      head = `Waited ${seconds} — ${subject} is hidden`
+    } else {
+      const drawn = value.visible === undefined || value.visible === 0 || value.matches === undefined
+        ? ''
+        : ` (${String(value.visible)} of ${plural(value.matches, '1 match', `${String(value.matches)} matches`)} still visible)`
+      head = `Waited ${seconds} and ${subject} is still visible${drawn}`
+        + '; take a browser_snapshot to see what the page says now'
+    }
+  } else if (args.attribute !== undefined) {
+    const subject = locatorSubject(args)
+    const said = value.attributeValue === undefined
+      ? `has no ${args.attribute} attribute`
+      : `has ${args.attribute} = ${JSON.stringify(value.attributeValue)}`
+    if (value.matched) {
+      const which = value.element === undefined ? subject : describeElement(value.element)
+      const among = value.matches !== undefined && value.matches > 1 && args.index === undefined
+        ? ` (one of ${String(value.matches)} matches)`
+        : ''
+      head = `Waited ${seconds} — ${which} ${said}${among}`
+    } else if (args.index !== undefined && value.matches !== undefined && value.matches <= args.index) {
+      // Nothing at that position, so there is no attribute value to report: the
+      // count is the answer, and saying "has no src" would suggest an element
+      // that is there without the attribute.
+      const total = plural(value.matches, '1 match', `${String(value.matches)} matches`)
+      head = `Waited ${seconds} and ${locatorSubject(args, { dropIndex: true })} has no element at `
+        + `index ${String(args.index)} (${total}); take a browser_snapshot to see what the page says now`
+    } else {
+      const firstOf = value.matches !== undefined && value.matches > 1 && args.index === undefined
+        ? ` (the first of ${String(value.matches)} matches)`
+        : ''
+      // The rules are repeated here because the value alone does not say what
+      // was wrong with it, and the caller reading the result later may not be
+      // the caller that wrote the pattern.
+      const rules = [
+        args.pattern === undefined ? '' : `matching ${JSON.stringify(args.pattern)}`,
+        args.notPattern === undefined ? '' : `not matching ${JSON.stringify(args.notPattern)}`,
+      ].filter(rule => rule !== '').join(' and ')
+      const expected = rules === '' ? '' : `; it was waiting for a value ${rules}`
+      head = `Waited ${seconds} and ${subject} still ${said}${firstOf}${expected}`
+        + '; take a browser_snapshot to see what the page says now'
+    }
+  } else if (!value.matched) {
     const wanted = args.enabled === true ? 'nothing usable matched' : 'nothing matched'
     // A wait that asked for something it could act on gets told when the element
     // is there and merely unusable: "the page has not enabled it yet" and "it
@@ -329,9 +475,20 @@ export function waitText(
       ? ''
       : `; ${value.disabled === 1 ? 'the element it names is' : `all ${String(value.disabled)} elements it names are`}`
         + ` on the page, and the page says ${value.disabled === 1 ? 'it is' : 'they are'} disabled`
-    head = `Waited ${seconds} and ${wanted} ${waitedFor(args)}${still}`
+    // An index that named nothing is not the same answer as a page that had
+    // nothing: how many did match is what tells a caller that counted wrong
+    // from a page that never got there. A picked-but-disabled element is a
+    // different case, and the clause above has already described it.
+    const missed = args.index === undefined || value.disabled !== undefined
+      || value.matches === undefined || value.matches === 0
+      ? ''
+      : `; ${String(value.matches)} matched, so this index names none of them`
+    head = `Waited ${seconds} and ${wanted} ${waitedFor(args)}${still}${missed}`
       + '; take a browser_snapshot to see what the page says now'
-  } else if (value.matches !== undefined && value.matches > 1) {
+  } else if (value.matches !== undefined && value.matches > 1 && args.index === undefined) {
+    // With an index the caller already said which of the matches it meant, so
+    // the many-matches advice would be telling it to narrow a locator that
+    // named exactly one element.
     head = `Waited ${seconds} — ${String(value.matches)} elements match ${waitedFor(args)}`
       + '; a click on this locator would be refused as ambiguous, so narrow it'
   } else if (value.element !== undefined) {
@@ -467,12 +624,15 @@ function readbackSaid(report: ActionReport): string {
  * @param subject - the verb and element, e.g. `Clicked button "Send"`.
  * @param report - what the action reported.
  * @param tabs - the session's open pages.
+ * @param received - how the result names what an obstruction received, for the
+ * one action whose gesture is not a press.
  * @returns the text block a tool result renders.
  */
 export function actionText(
   subject: string,
   report: ActionReport,
   tabs: readonly TabSummary[],
+  received = 'The click was received by',
 ): string {
   const title = report.title === '' ? '' : ` — ${JSON.stringify(report.title)}`
   const recovered = report.recovered === true
@@ -482,10 +642,16 @@ export function actionText(
   // between "this element does nothing" and "an open menu took the click".
   const covered = report.obstructed === undefined
     ? ''
-    : `\nThe click was received by ${describeElement(report.obstructed)}, which is over the element the ref named.`
+    : `\n${received} ${describeElement(report.obstructed)}, which is over the element the ref named.`
   const asked = dialogsText(report.dialogs ?? [])
   const dialogs = asked === '' ? '' : `\n${asked}`
-  return `${subject}.\nPage: ${report.url}${title}\n${changedText(report)}${changesSaid(report)}${readbackSaid(report)}${covered}${recovered}${dialogs}\n\n${tabsText(tabs)}`
+  // A retried write is not a quiet detail: the caller asked for one gesture and
+  // this result describes a different one, which is what explains a paste event
+  // in the page's own console.
+  const fellBack = report.fellBackTo === 'paste'
+    ? '\nThe field dropped the typed characters, so the same text was pasted instead (fell back to paste).'
+    : ''
+  return `${subject}.\nPage: ${report.url}${title}\n${changedText(report)}${changesSaid(report)}${readbackSaid(report)}${fellBack}${covered}${recovered}${dialogs}\n\n${tabsText(tabs)}`
 }
 
 /**
@@ -517,7 +683,31 @@ export function uploadText(value: UploadReport & { readonly tabs: readonly TabSu
     : ''
   const asked = dialogsText(value.dialogs ?? [])
   const dialogs = asked === '' ? '' : `\n${asked}`
-  return `${subject}\nPage: ${value.url}${title}\n${changedText(value)}${changesSaid(value)}${covered}${recovered}${dialogs}\n\n${tabsText(value.tabs)}`
+  return `${subject}\nPage: ${value.url}${title}\n${changedText(value)}${changesSaid(value)}${settleSaid(value.settle)}${covered}${recovered}${dialogs}\n\n${tabsText(value.tabs)}`
+}
+
+/**
+ * What an upload's settle summary says, when the call asked for one.
+ *
+ * The two outcomes read differently on purpose: a page that converged is being
+ * told "here is the URL it settled on", and one that did not is being told what
+ * it was still showing, which is the difference between "the upload failed" and
+ * "the upload is still running".
+ * @param settle - the summary the upload reported, when it reported one.
+ * @returns the line with its newline, or nothing when the call watched nothing.
+ */
+function settleSaid(settle: UploadSettle | undefined): string {
+  if (settle === undefined) return ''
+  const images = settle.images === undefined || settle.images.length === 0
+    ? ''
+    : ` Its new image URL(s): ${settle.images.map(url => JSON.stringify(url)).join(', ')}.`
+  const text = settle.textChanged === undefined
+    ? ''
+    : ` The editor now reads ${JSON.stringify(settle.textChanged)}.`
+  return settle.settled
+    ? `\nThe page settled on a result.${images}${text}`
+    : `\nThe page did not settle within the budget: its images were still temporary or still the ones `
+      + `it had.${images}${text}`
 }
 
 /**
@@ -543,6 +733,22 @@ export function snapshotText(value: {
   const asked = dialogsText(value.dialogs ?? [])
   const dialogs = asked === '' ? '' : `\n\n${asked}`
   return `${head}${value.text}${spilled}${dialogs}\n\n${tabsText(value.tabs)}`
+}
+
+/**
+ * A capture's dimension as the strict integer its result schema declares.
+ *
+ * A display scaled 125% reports a visual viewport like `1236.6667` CSS pixels,
+ * and a fractional size fails the harness's validation of the whole tool result
+ * with `"value.width" must be an integer` — the JPEG is on disk, the model gets
+ * an error (measured 2026-12-10 on Windows at 125% and 150% scaling). The
+ * browser layer rounds too; this is the same fact at the boundary the schema
+ * enforces, because a schema that says integer is not negotiable.
+ * @param value - a length in CSS pixels.
+ * @returns the value as a whole, non-negative pixel count.
+ */
+export function wholePixels(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0
 }
 
 /**
@@ -783,6 +989,15 @@ const UPLOAD_PROPERTIES = {
     required: true,
     items: UPLOAD_FILE_SCHEMA,
   },
+  settle: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      settled: { type: 'boolean', required: true },
+      images: { type: 'array', items: { type: 'string' } },
+      textChanged: { type: 'string' },
+    },
+  },
 } as const
 
 /** The reported shape of one element an action or a wait named. */
@@ -873,6 +1088,8 @@ const WAIT_PROPERTIES = {
   element: ELEMENT_SCHEMA,
   matches: { type: 'integer' },
   disabled: { type: 'integer' },
+  visible: { type: 'integer' },
+  attributeValue: { type: 'string' },
   changes: CHANGES_SCHEMA,
   changesOmitted: { type: 'integer' },
 } as const
@@ -936,11 +1153,24 @@ const SELECTOR_PARAMETER = {
  * the characters.
  */
 const TEXT_PARAMETER = {
-  text: { type: 'string', description: 'Accessible name to match as a case-insensitive substring, without knowing the role. Use this or role+name, not both.' },
+  text: { type: 'string', description: 'Accessible name to match as a case-insensitive substring, without knowing the role — or, for a text field, the value it currently holds, which a snapshot prints as value="…". Use this or role+name, not both.' },
 } as const
 
 /**
- * The four ways a call names an element by what the page says.
+ * Which of several matches a call means, when it already knows.
+ *
+ * The ambiguity refusal lists its candidates in this order, so the number
+ * beside the line a caller wants is the number it passes — no `:last-of-type`
+ * guessed at the DOM's shape. Not passing it changes nothing: several matches
+ * are still refused rather than silently choosing one.
+ */
+const INDEX_PARAMETER = {
+  index: { type: 'integer', description: 'Which of several matches to use, counting from 0 — the way to pick the second of two identically named controls without guessing at a :last-of-type selector. The order is the one a refusal lists. Give it with role+name, text, or selector; a ref already names one element.' },
+} as const
+
+/**
+ * The four ways a call names an element by what the page says, and how it picks
+ * one of them when the page answers with several.
  *
  * Shared by every tool that names an element — the acting tools add `ref`, the
  * waiting tool adds an address and a fixed time instead, because a ref is an
@@ -952,6 +1182,7 @@ const LOCATOR_PARAMETERS = {
   ...NAME_PARAMETER,
   ...TEXT_PARAMETER,
   ...SELECTOR_PARAMETER,
+  ...INDEX_PARAMETER,
 } as const
 
 /**
@@ -976,11 +1207,16 @@ const TARGET_PARAMETERS = {
  * silently narrowed, because guessing which half it meant is how a click lands
  * on an element nobody named. `name` without `role` is refused for the same
  * reason — it is not a narrower question, it is a different one (`text`).
+ *
+ * `index` is not a form of its own: it says which of the elements one form
+ * matched to use, so it is refused when no form was given and when it is not a
+ * whole non-negative number. The browser layer applies it against the same
+ * candidate list a refusal prints.
  * @param args - the call's arguments.
  * @param tool - the tool name, for the error text.
  * @param hint - whether this tool also takes a ref, which the refusal mentions.
  * @returns the locator, or `undefined` when the call wrote none.
- * @throws {Error} when the arguments mix forms.
+ * @throws {Error} when the arguments mix forms or the index cannot be used.
  */
 function locatorOf(
   args: {
@@ -988,6 +1224,7 @@ function locatorOf(
     readonly name?: string
     readonly text?: string
     readonly selector?: string
+    readonly index?: number
   },
   tool: string,
   hint: { readonly mentionRef?: boolean } = {},
@@ -998,6 +1235,12 @@ function locatorOf(
       + 'and text is the parameter that matches by what an element says',
     )
   }
+  if (args.index !== undefined && (!Number.isInteger(args.index) || args.index < 0)) {
+    throw new Error(
+      `dsh-browser: ${tool} was given index ${String(args.index)}; indexes are 0-based whole `
+      + 'numbers, so the first match is 0 and a negative index names nothing',
+    )
+  }
   const forms = [args.role, args.text, args.selector]
   if (forms.filter(form => form !== undefined).length > 1) {
     const alternative = hint.mentionRef === false ? '' : ', or a ref from browser_snapshot'
@@ -1006,11 +1249,19 @@ function locatorOf(
       + `give exactly one${alternative}`,
     )
   }
-  if (args.role !== undefined) {
-    return { role: args.role, ...args.name === undefined ? {} : { name: args.name } }
+  if (args.index !== undefined && forms.every(form => form === undefined)) {
+    throw new Error(
+      `dsh-browser: ${tool} was given index without a locator; index picks one of the elements `
+      + 'role+name, text, or selector matches'
+      + (hint.mentionRef === false ? '' : ', and a ref already names one element'),
+    )
   }
-  if (args.text !== undefined) return { text: args.text }
-  if (args.selector !== undefined) return { selector: args.selector }
+  const index = args.index === undefined ? {} : { index: args.index }
+  if (args.role !== undefined) {
+    return { role: args.role, ...args.name === undefined ? {} : { name: args.name }, ...index }
+  }
+  if (args.text !== undefined) return { text: args.text, ...index }
+  if (args.selector !== undefined) return { selector: args.selector, ...index }
   return undefined
 }
 
@@ -1032,10 +1283,19 @@ function elementTarget(
     readonly name?: string
     readonly text?: string
     readonly selector?: string
+    readonly index?: number
   },
   tool: string,
   hint: { readonly contentParameter?: string } = {},
 ): ElementTarget | undefined {
+  // Asked before the locator is read: a ref and an index are two answers to the
+  // same question, and "index without a locator" would blame the wrong half.
+  if (args.ref !== undefined && args.index !== undefined) {
+    throw new Error(
+      `dsh-browser: ${tool} was given both ref and index; index picks one of several matches a `
+      + 'locator finds and a ref already names one element, so pass exactly one of them',
+    )
+  }
   const locator = locatorOf(args, tool, { mentionRef: true })
   if (args.ref === undefined) return locator
   if (locator !== undefined) {
@@ -1091,11 +1351,23 @@ function dialogOptions(args: {
  * the same reason: a call that wrote two of them was asking for something this
  * does not implement, and a wait that silently picked one would report a page as
  * ready when the caller was waiting for something else.
+ *
+ * `enabled`, `absent`, `hidden` and `attribute` are not conditions of their own
+ * either: each is a state of an element the locator names, so at most one of
+ * them may be given, and none can stand next to `url` or `time`. The four cover
+ * what a page does after an action — a control becomes usable, a placeholder
+ * goes away, a control is hidden rather than removed, or an attribute changes —
+ * which are the shapes a caller otherwise polls by hand.
  */
 const WAIT_PARAMETERS = {
   url: { type: 'string', description: 'Wait until the address the page shows contains this text, without regard to case.' },
   enabled: { type: 'boolean', description: 'Wait until the element this call names can take a press: it is on the page and the page does not say it is disabled. Give it with text, role+name, or selector — an address or a fixed time has nothing to be enabled.' },
-  time: { type: 'integer', description: `Wait this many milliseconds with nothing to observe — the last resort, for a page that cannot be asked anything yet. Prefer a condition: a condition returns the moment it holds, and reports what the page did meanwhile. At most ${String(WAIT_MAX_MS)}, and it is the budget of the call when no timeoutMs is given.` },
+  absent: { type: 'boolean', description: 'Wait until the element this call names is gone: nothing answers the locator any more, or with index, nothing is left at that position. Use it for a placeholder, badge, or overlay that is removed when the work finishes.' },
+  hidden: { type: 'boolean', description: 'Wait until the element this call names is no longer drawn: it is gone, or no match is visible — no box, display:none, visibility:hidden, opacity:0, the hidden attribute, or a hidden ancestor. Use it for a control that is hidden rather than removed. With index only that element is asked about.' },
+  attribute: { type: 'string', description: 'Wait until the element this call names has this DOM attribute in the shape asked for, read with getAttribute — so an <img src> set to a blob: URL reads as blob:…, and a value the page filled by script falls back to the field\'s value. Give pattern or notPattern to wait for a value; without either, the attribute merely has to exist.' },
+  pattern: { type: 'string', description: 'Wait until the attribute value matches this JavaScript regular expression. Needs attribute, and combines with notPattern: both have to hold.' },
+  notPattern: { type: 'string', description: 'Wait until the attribute value does not match this JavaScript regular expression. Needs attribute, and combines with pattern. A missing attribute does not satisfy it, so an <img> whose src is not set yet keeps the wait going instead of passing it.' },
+  time: { type: 'integer', description: `Wait this many whole milliseconds with nothing to observe — the last resort, for a page that cannot be asked anything yet. Prefer a condition: a condition returns the moment it holds, and reports what the page did meanwhile. At most ${String(WAIT_MAX_MS)}, and it is the budget of the call when no timeoutMs is given.` },
   timeoutMs: { type: 'integer', description: `How long to wait before reporting that the condition has not held, in milliseconds; default ${String(WAIT_DEFAULT_MS)} — or the value of time when only time is given — and at most ${String(WAIT_MAX_MS)}. The result says which happened either way, so a timeout is an answer rather than a failure.` },
 } as const
 
@@ -1116,29 +1388,106 @@ export function waitBudget(args: { readonly time?: number; readonly timeoutMs?: 
 }
 
 /**
+ * One wait's regular expression, compiled before the polling starts.
+ *
+ * A pattern that never parsed is a mistake in the question, not an answer from
+ * the page: learning it after the budget ran out would report a timeout that
+ * never was, so the refusal happens here, in the caller's own words.
+ * @param source - what the caller wrote.
+ * @param parameter - which of the two parameters carried it, for the message.
+ * @returns the compiled expression.
+ * @throws {Error} when it is not a regular expression the engine accepts.
+ */
+function waitPattern(source: string, parameter: 'pattern' | 'notPattern'): RegExp {
+  try {
+    return new RegExp(source)
+  } catch (error) {
+    throw new Error(
+      `dsh-browser: browser_wait was given ${parameter} ${JSON.stringify(source)}, which is not a valid `
+      + `regular expression: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+/**
  * The condition a wait declared.
+ *
+ * The element states are modifiers on the locator, not conditions beside it:
+ * `absent`, `hidden`, `enabled` and `attribute` each ask something about the
+ * element the locator names, so at most one may be given, it needs a locator,
+ * and it cannot stand next to `url` or `time`. A call that wrote two of them was
+ * asking for something this does not implement — and a wait that silently
+ * picked one would report a page as ready while the other was still pending.
  * @param args - the call's arguments.
  * @returns what to wait for.
- * @throws {Error} when nothing was named, when more than one thing was, or when
- * the budget asked for cannot be honoured.
+ * @throws {Error} when nothing was named, when the pieces contradict each other,
+ * when a pattern is not a regular expression, or when the budget cannot be honoured.
  */
 export function waitCondition(args: {
   readonly role?: string
   readonly name?: string
   readonly text?: string
   readonly selector?: string
+  readonly index?: number
   readonly enabled?: boolean
+  readonly absent?: boolean
+  readonly hidden?: boolean
+  readonly attribute?: string
+  readonly pattern?: string
+  readonly notPattern?: string
   readonly url?: string
   readonly time?: number
   readonly timeoutMs?: number
 }): WaitCondition {
   const locator = locatorOf(args, 'browser_wait', { mentionRef: false })
-  // Not a condition of its own: "usable" is a question about an element, so a
-  // call that asked for it must also say which element it means.
-  if (args.enabled === true && locator === undefined) {
+  if (args.pattern !== undefined && args.attribute === undefined) {
     throw new Error(
-      'dsh-browser: browser_wait was given enabled without an element to wait for; give it with '
-      + 'role+name, text, or selector — an address or a fixed time has nothing that can be enabled',
+      'dsh-browser: browser_wait was given pattern without attribute; pattern is the shape of an '
+      + 'attribute value, so name the attribute it belongs to or drop the pattern',
+    )
+  }
+  if (args.notPattern !== undefined && args.attribute === undefined) {
+    throw new Error(
+      'dsh-browser: browser_wait was given notPattern without attribute; notPattern is the shape an '
+      + 'attribute value must not have, so name the attribute it belongs to or drop the notPattern',
+    )
+  }
+  if (args.attribute !== undefined && args.attribute.trim() === '') {
+    throw new Error(
+      'dsh-browser: browser_wait was given an empty attribute name; name the DOM attribute to read, '
+      + 'such as src or aria-busy',
+    )
+  }
+  const pattern = args.pattern === undefined ? undefined : waitPattern(args.pattern, 'pattern')
+  const notPattern = args.notPattern === undefined ? undefined : waitPattern(args.notPattern, 'notPattern')
+  const states = [
+    args.absent === true ? 'absent' : undefined,
+    args.hidden === true ? 'hidden' : undefined,
+    args.enabled === true ? 'enabled' : undefined,
+    args.attribute !== undefined ? 'attribute' : undefined,
+  ].filter((state): state is string => state !== undefined)
+  if (states.length > 1) {
+    throw new Error(
+      `dsh-browser: browser_wait was given more than one element state (${states.join(', ')}); `
+      + 'absent, hidden, enabled, and attribute are different questions about the same element, '
+      + 'so give at most one of them',
+    )
+  }
+  // None of the states is a condition of its own: each is a question about an
+  // element, so a call that asked for one must also say which element it means.
+  if (states.length === 1 && locator === undefined) {
+    const state = states[0] ?? 'an element state'
+    throw new Error(
+      `dsh-browser: browser_wait was given ${state} without an element to wait for; give it with `
+      + 'role+name, text, or selector'
+      + (state === 'enabled' ? ' — an address or a fixed time has nothing that can be enabled' : ''),
+    )
+  }
+  if (states.length === 1 && (args.url !== undefined || args.time !== undefined)) {
+    throw new Error(
+      `dsh-browser: browser_wait was given ${states[0] ?? 'an element state'} together with url or `
+      + 'time; an element state is asked about the element a locator names, so give it with '
+      + 'role+name, text, or selector and without url or time',
     )
   }
   const given = [locator !== undefined, args.url !== undefined, args.time !== undefined]
@@ -1181,6 +1530,15 @@ export function waitCondition(args: {
   return {
     ...locator === undefined ? {} : { locator },
     ...args.enabled !== true ? {} : { enabled: true },
+    ...args.absent !== true ? {} : { absent: true },
+    ...args.hidden !== true ? {} : { hidden: true },
+    ...args.attribute === undefined ? {} : {
+      attribute: {
+        name: args.attribute,
+        ...pattern === undefined ? {} : { pattern },
+        ...notPattern === undefined ? {} : { notPattern },
+      },
+    },
     ...args.url === undefined ? {} : { url: args.url },
     ...args.time === undefined ? {} : { timeMs: args.time },
   }
@@ -1447,9 +1805,9 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
         browser,
         exec.signal,
         choosing
-          ? `selecting on ${describeTarget(args, target)}`
-          : checking ? `setting the checked state of ${describeTarget(args, target)}`
-            : `clicking ${describeTarget(args, target)}`,
+          ? `selecting on ${describeTarget(target)}`
+          : checking ? `setting the checked state of ${describeTarget(target)}`
+            : `clicking ${describeTarget(target)}`,
         async () => {
           await actOnPage(browser, args.targetId)
           return choosing
@@ -1474,16 +1832,92 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
   })), 'dsh-browser: browser_click')
 
   ctx.effect(() => ctx.tools.register(defineTool({
-    name: 'browser_type',
-    description: 'Type text into an element, replacing what the field holds, press a key, or both. Name the element with a ref from browser_snapshot, or — when the page re-rendered and the ref is refused, or two controls share a name — with role+name, text, or a CSS selector, which are resolved when the call runs. The characters to insert are value; text names an element. A key may be a chord such as "Control+A" or "Shift+Tab". With no element, value and key go to whatever the page has focused and nothing is replaced — that is how Escape closes a menu the page opened. An element the page says cannot take text — read-only, disabled, or not a text control — is refused instead of reported as typed into. Reports whether the page changed and the first few changes it made; when value is given, it also reads the field back and says whether it came back empty or unchanged, which is how a controlled or rich-text editor that silently dropped the text shows up without a second call.',
+    name: 'browser_hover',
+    description: 'Move the mouse over an element, or to a viewport point, without pressing anything — the way a menu that only opens on hover, a side tool button, or a tooltip is reached. Name the element with a ref from browser_snapshot, or — when the page re-rendered and the ref is refused, or two controls share a name — with role+name, text, or a CSS selector, which are resolved when the call runs. Pass x and y instead to put the pointer at a viewport point no element describes, such as a canvas or a drag handle; the two ways are alternatives and one of them is required. No press is sent: the page sees the pointer arrive and nothing more, so a hover cannot open a menu and choose from it. The pane draws the pointer where it landed, without the ripple a click draws. Reports the element (when one was named), the address the page ended on, whether the page changed and the first few changes it made — a menu that opens on hover is a change — and, with force, what the pointer actually landed on.',
     parameters: {
       ...TARGET_PARAMETERS,
       ...TARGET_ID_PARAMETER,
-      value: { type: 'string', description: 'The text to insert; non-Latin text is inserted as characters, not keystrokes. This is the content, not a way to find the element — that is text.' },
+      x: { type: 'number', description: 'Horizontal position in the page\'s viewport, in CSS pixels — the space browser_snapshot\'s boxes are measured in, not document coordinates — for a point no element describes. Pair it with y and pass no element.' },
+      y: { type: 'number', description: 'Vertical position in the page\'s viewport, in CSS pixels, not a document coordinate; pair it with x and pass no element.' },
+      force: { type: 'boolean', description: 'Move the pointer even when the page says another element would receive it, such as an overlay. What the pointer landed on is then reported instead of refused. Unlike a click, a disabled control is not refused: a page drops the press on one but still shows what its own hover styling shows.' },
+      ...DIALOG_PARAMETERS,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ref: { type: 'string' },
+          ...ACTION_PROPERTIES,
+          tabs: TABS_SCHEMA,
+        },
+      },
+      render: (args, value) => [{
+        type: 'text',
+        text: actionText(hoverSubject(args, value), value, value.tabs, 'The pointer went to'),
+      }],
+    },
+    async execute(args, exec) {
+      const browser = browserFor(pool, exec)
+      const target = elementTarget(args, 'browser_hover')
+      const horizontal = args.x !== undefined
+      const vertical = args.y !== undefined
+      if (horizontal !== vertical) {
+        throw new Error(
+          `dsh-browser: browser_hover was given ${horizontal ? 'x' : 'y'} without `
+          + `${horizontal ? 'y' : 'x'}; a point is a pair, so pass both or neither`,
+        )
+      }
+      if (target !== undefined && horizontal) {
+        throw new Error(
+          'dsh-browser: browser_hover was given both an element and x/y; an element is resolved at '
+          + 'the moment of the call and a point is already a place, so pass exactly one of them',
+        )
+      }
+      if (target === undefined && !horizontal) {
+        throw new Error(
+          'dsh-browser: browser_hover needs something to move the pointer onto: pass a ref from '
+          + 'browser_snapshot, role+name, text, or selector for an element, or x and y for a viewport '
+          + 'point',
+        )
+      }
+      const at = args.x === undefined || args.y === undefined ? undefined : { x: args.x, y: args.y }
+      const report = await cancelable(
+        browser,
+        exec.signal,
+        at === undefined
+          ? `moving the pointer over ${target === undefined ? 'the page' : describeTarget(target)}`
+          : `moving the pointer to ${String(at.x)}, ${String(at.y)}`,
+        async () => {
+          await actOnPage(browser, args.targetId)
+          return await browser.hover(target, {
+            ...at === undefined ? {} : { at },
+            ...args.force === undefined ? {} : { force: args.force },
+            ...dialogOptions(args),
+          })
+        })
+      return {
+        ...args.ref === undefined ? {} : { ref: args.ref },
+        ...asResult(report),
+        changed: [...report.changed],
+        tabs: [...browser.status().tabs],
+      }
+    },
+    timeoutMs: PAGE_TIMEOUT_MS,
+  })), 'dsh-browser: browser_hover')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: 'browser_type',
+    description: 'Type text into an element, replacing what the field holds, press a key, or both. Name the element with a ref from browser_snapshot, or — when the page re-rendered and the ref is refused, or two controls share a name — with role+name, text, or a CSS selector, which are resolved when the call runs. The characters to insert are value; text names an element. A key may be a chord such as "Control+A" or "Shift+Tab"; submit: true presses Enter, which is what a search box or a chat composer submits with — it is the one form whose meaning is "choose". With no element, value and key go to whatever the page has focused and nothing is replaced — that is how Escape closes a menu the page opened. An element the page says cannot take text — read-only, disabled, or not a text control — is refused instead of reported as typed into. Three modes cover the three kinds of field: type (the default) inserts characters and is what a plain input wants; paste offers the page a paste event, which is what a rich-text editor commits; set writes an <input> or <textarea> value through its own setter and dispatches input and change, which is what a React or Vue controlled field needs — those drop typed characters but accept a real input event. A typed write that comes back unchanged is retried once as a paste, and the result says so. Reports whether the page changed and the first few changes it made; when value is given, it also reads the field back and says whether it came back empty or unchanged, which is how a controlled or rich-text editor that silently dropped the text shows up without a second call.',
+    parameters: {
+      ...TARGET_PARAMETERS,
+      ...TARGET_ID_PARAMETER,
+      value: { type: 'string', description: 'The text to insert; non-Latin text is inserted as characters, not keystrokes. This is the content, not a way to find the element — that is text. With mode: "paste" and html, it may be omitted and the markup\'s own words are used. With mode: "set", an empty value clears the field.' },
       key: { type: 'string', description: 'Key or chord to press after the text, such as Enter, Escape, or Control+A.' },
-      clear: { type: 'boolean', description: 'Whether to replace the field\'s current content first; defaults to true for mode "type" and false for mode "paste", and needs an element to act on. A paste that cleared a rich-text editor first would delete the blocks and images an earlier call put there, which is why it appends at the caret unless clear: true is passed. An <input> or <textarea> is cleared by selecting its value; a contenteditable is cleared with select-all and Backspace, because it has no value to select.' },
-      mode: { type: 'string', enum: ['type', 'paste'], description: 'How the text goes in. type (the default) inserts it as characters. paste offers it to the page as a paste event with the text on the event\'s own clipboard data, which is what rich-text editors (Draft.js, Lexical, ProseMirror) need: they keep their own document model and only commit blocks they parsed from a paste, so multi-line text keeps its paragraphs instead of collapsing into one. A page with no paste handler still gets the text, inserted the plain way.' },
-      html: { type: 'string', description: 'Rich-text markup to paste beside value, such as "<h2>Title</h2><p><strong>bold</strong></p>"; needs mode: "paste", and may be given without value. Both text/html and a plain-text rendering are put on the event\'s clipboard data, so an editor that understands markup renders it and one that does not still receives the words.' },
+      submit: { type: 'boolean', description: 'Press Enter after the write, the way the field\'s form submits: a search box, a chat composer, a login form. It is the same key as key: "Enter", so pass one of them, not both.' },
+      clear: { type: 'boolean', description: 'Whether to replace the field\'s current content first; defaults to true for mode "type" and "set" and false for mode "paste", and needs an element to act on. A paste that cleared a rich-text editor first would delete the blocks and images an earlier call put there, which is why it appends at the caret unless clear: true is passed. An <input> or <textarea> is cleared by selecting its value; a contenteditable is cleared with select-all and Backspace, because it has no value to select. In mode "set", clear: false appends to the value the field holds.' },
+      mode: { type: 'string', enum: ['type', 'paste', 'set'], description: 'How the text goes in. type (the default) inserts it as characters. paste offers it to the page as a paste event with the text on the event\'s own clipboard data, which is what rich-text editors (Draft.js, Lexical, ProseMirror) need: they keep their own document model and only commit blocks they parsed from a paste, so multi-line text keeps its paragraphs instead of collapsing into one. A page with no paste handler still gets the text, inserted the plain way. set writes the value of an <input> or <textarea> through the element\'s own prototype setter and dispatches input and change, which is what a React- or Vue-controlled field needs: it replaces the value from its own state, so typed characters vanish while a real input event is what its model listens for. set needs an element and cannot be combined with html.' },
+      html: { type: 'string', description: 'Rich-text markup to paste beside value, such as "<h2>Title</h2><p><strong>bold</strong></p>"; needs mode: "paste", and may be given without value — its own words are then the plain-text half. Both text/html and a plain-text rendering are put on the event\'s clipboard data, so an editor that understands markup renders it and one that does not still receives the words.' },
       ...DIALOG_PARAMETERS,
     },
     output: {
@@ -1497,6 +1931,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
           ...ACTION_PROPERTIES,
           focused: ELEMENT_SCHEMA,
           readback: READBACK_SCHEMA,
+          fellBackTo: { type: 'string', enum: ['paste'] },
           tabs: TABS_SCHEMA,
         },
       },
@@ -1514,21 +1949,42 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
           + 'of a paste, so pass mode: "paste" or drop html',
         )
       }
-      if (target === undefined && args.value === undefined && args.key === undefined && args.html === undefined) {
+      if (args.submit === true && args.key !== undefined) {
+        throw new Error(
+          'dsh-browser: browser_type was given both submit and key; submit presses Enter and key names '
+          + 'the key to press after the text, so give one of them',
+        )
+      }
+      if (args.mode === 'set' && target === undefined) {
+        throw new Error(
+          'dsh-browser: browser_type in mode "set" needs an element: a value is written into a named '
+          + '<input> or <textarea>, so pass a ref from browser_snapshot, or role+name, text, or selector',
+        )
+      }
+      if (
+        target === undefined
+        && args.value === undefined
+        && args.key === undefined
+        && args.html === undefined
+        && args.submit !== true
+      ) {
         throw new Error(
           'dsh-browser: browser_type needs value to type, a key to press, or both; '
           + 'with no element they go to whatever the page has focused (and html needs mode: "paste")',
         )
       }
+      // `submit` is the same keystroke as `key: "Enter"`; resolving it here keeps
+      // one key path in the browser layer and one thing in the result.
+      const key = args.submit === true ? 'Enter' : args.key
       const report = await cancelable(
         browser,
         exec.signal,
-        `typing into ${target === undefined ? 'the focused element' : describeTarget(args, target)}`,
+        `typing into ${target === undefined ? 'the focused element' : describeTarget(target)}`,
         async () => {
           await actOnPage(browser, args.targetId)
           return await browser.type(target, args.value ?? '', {
             ...args.clear === undefined ? {} : { clear: args.clear },
-            ...args.key === undefined ? {} : { key: args.key },
+            ...key === undefined ? {} : { key },
             ...args.mode === undefined ? {} : { mode: args.mode },
             ...args.html === undefined ? {} : { html: args.html },
             ...dialogOptions(args),
@@ -1537,7 +1993,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       return {
         ...args.ref === undefined ? {} : { ref: args.ref },
         ...args.value === undefined ? {} : { value: args.value },
-        ...args.key === undefined ? {} : { key: args.key },
+        ...key === undefined ? {} : { key },
         ...asResult(report),
         changed: [...report.changed],
         tabs: [...browser.status().tabs],
@@ -1548,7 +2004,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'browser_upload',
-    description: 'Put local files into the page from their paths — an image, a PDF, any file a form or an editor takes. Nothing is fetched over the network and no URL is opened, so a strict Content-Security-Policy has nothing to block. Three modes cover the three shapes a page takes files in: input (the default) fills a hidden or visible <input type="file"> through the browser itself, and needs the input; chooser presses a button or control and catches the file chooser that press opens, and needs that control; paste reads the bytes and dispatches a paste event carrying real File objects at an element (or whatever the page has focused), and is the one mode that works on an editor with no file input at all. Files are paths, absolute or relative to the session workspace, checked before anything touches the page; mode "paste" carries the bytes through the page, so it refuses a file over 25 MiB and points at the other two modes. Reports the mode, each file\'s name, media type and size, and what the page changed.',
+    description: 'Put local files into the page from their paths — an image, a PDF, any file a form or an editor takes. Nothing is fetched over the network and no URL is opened, so a strict Content-Security-Policy has nothing to block. Three modes cover the three shapes a page takes files in: input (the default) fills a hidden or visible <input type="file"> through the browser itself, and needs the input; chooser presses a button or control and catches the file chooser that press opens, and needs that control; paste reads the bytes and dispatches a paste event carrying real File objects at an element (or whatever the page has focused), and is the one mode that works on an editor with no file input at all. Files are paths, absolute or relative to the session workspace, checked before anything touches the page; mode "paste" carries the bytes through the page, so it refuses a file over 25 MiB and points at the other two modes. Reports the mode, each file\'s name, media type and size, and what the page changed. Pass settleMs to also watch the page finish the upload: an editor that shows a preview immediately and swaps its blob: URL once the upload answers looks the same either way, and the settle summary says which happened.',
     parameters: {
       ...TARGET_PARAMETERS,
       ...TARGET_ID_PARAMETER,
@@ -1556,7 +2012,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: 'Local files to upload, absolute or relative to the session workspace. Each must exist and be a regular file. The order is the order the page receives, which is how a gallery keeps its cover first.',
+        description: 'Local files to upload, absolute or relative to the session workspace. Each must exist and be a regular file. The order is the order the page receives it, which is how a gallery keeps its cover first.',
       },
       mode: {
         type: 'string',
@@ -1565,7 +2021,11 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       },
       timeoutMs: {
         type: 'integer',
-        description: 'How long mode "chooser" waits for the browser to report a file chooser, in milliseconds; default 5000. Used only by that mode.',
+        description: 'How long mode "chooser" waits for the browser to report a file chooser, in milliseconds; default 10000. Used only by that mode.',
+      },
+      settleMs: {
+        type: 'integer',
+        description: 'How long to watch the page finish the upload, in milliseconds; default 0, which watches nothing. With a budget the call waits until a new image stops being a blob:/data: URL or an editor\'s upload placeholder goes away, then reports settled, the new image URLs, and the text the editor ended with. Reaching the budget is not an error: settled is then false and whatever the page showed is still reported. At most 60000.',
       },
       ...DIALOG_PARAMETERS,
     },
@@ -1603,22 +2063,30 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
         browser,
         exec.signal,
         `uploading ${plural(args.files.length, '1 file', `${String(args.files.length)} files`)} with mode `
-          + `"${mode}"${target === undefined ? '' : ` to ${describeTarget(args, target)}`}`,
+          + `"${mode}"${target === undefined ? '' : ` to ${describeTarget(target)}`}`,
         async () => {
           await actOnPage(browser, args.targetId)
           return await browser.upload(args.files, {
             mode,
             ...target === undefined ? {} : { target },
             ...args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs },
+            ...args.settleMs === undefined ? {} : { settleMs: args.settleMs },
             ...workspace === undefined ? {} : { baseDir: workspace.path },
             ...dialogOptions(args),
           })
         })
-      const { mode: reported, files, ...rest } = report
+      const { mode: reported, files, settle, ...rest } = report
       return {
         mode: reported,
         files: files.map(file => ({ name: file.name, path: file.path, mime: file.mime, bytes: file.bytes })),
         ...asResult(rest),
+        ...settle === undefined ? {} : {
+          settle: {
+            settled: settle.settled,
+            ...settle.images === undefined ? {} : { images: [...settle.images] },
+            ...settle.textChanged === undefined ? {} : { textChanged: settle.textChanged },
+          },
+        },
         changed: [...rest.changed],
         tabs: [...browser.status().tabs],
       }
@@ -1684,8 +2152,8 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       const dialogs = browser.takeDialogs()
       return {
         path,
-        width: shot.width,
-        height: shot.height,
+        width: wholePixels(shot.width),
+        height: wholePixels(shot.height),
         bytes: shot.jpeg.length,
         ...shot.element === undefined ? {} : { element: shot.element },
         ...image === undefined ? {} : { image },
@@ -1697,7 +2165,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'browser_wait',
-    description: 'Wait until the page reaches a state, then report whether it did. Give exactly one condition: text (a case-insensitive substring of an element\'s name), role with name, selector, url (a case-insensitive substring of the address), or time (a fixed wait, the last resort when the page cannot be asked anything yet). Add enabled: true to an element condition to wait until that element can actually take a press — the page no longer says it is disabled. Waits on the page already open — it does not start a browser. A condition that has not held before the budget is not an error: the result says matched: false, how long it waited, where the page is now, and what it changed meanwhile, which is what tells "still starting" from "this page will never do it".',
+    description: 'Wait until the page reaches a state, then report whether it did. Give exactly one condition: text (a case-insensitive substring of an element\'s name, or of what a text field holds), role with name, selector, url (a case-insensitive substring of the address), or time (a fixed wait, the last resort when the page cannot be asked anything yet). Add one element state to wait for something an element does: enabled: true until it can take a press, absent: true until it is gone, hidden: true until it is no longer drawn (hidden rather than removed), or attribute with pattern/notPattern until one of its attributes changes — the four shapes a caller otherwise polls by hand. A state needs the element locator and cannot be combined with url or time. Waits on the page already open — it does not start a browser. A condition that has not held before the budget is not an error: the result says matched: false, how long it waited, where the page is now, and what it changed meanwhile, which is what tells "still starting" from "this page will never do it".',
     parameters: {
       ...LOCATOR_PARAMETERS,
       ...WAIT_PARAMETERS,
@@ -1725,9 +2193,12 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
           ...dialogOptions(args),
         })
       })
-      const { changes, ...rest } = report
+      const { changes, attributeValue, ...rest } = report
       return {
         ...rest,
+        // The value crosses the boundary clipped: a data: URL is a legal
+        // attribute value and a huge one, and the render reads this same value.
+        ...attributeValue === undefined ? {} : { attributeValue: clipAttribute(attributeValue) },
         ...changes === undefined ? {} : { changes: [...changes] },
         tabs: [...browser.status().tabs],
       }
@@ -1965,6 +2436,26 @@ function typedSubject(
 }
 
 /**
+ * What a browser_hover call did: where the pointer went, in the one wording both
+ * of its halves use.
+ *
+ * A hover that named an element says which one; a hover that named a point says
+ * the point it was given, because there is no element to name and the coordinates
+ * are the whole of what the caller asked for.
+ * @param args - the call's arguments, for the point it named.
+ * @param value - what the call reported.
+ * @returns the subject line the action text starts with.
+ */
+function hoverSubject(
+  args: { readonly x?: number; readonly y?: number },
+  value: { readonly element?: ActionReport['element'] },
+): string {
+  if (value.element !== undefined) return `Moved the pointer over ${describeElement(value.element)}`
+  if (args.x === undefined || args.y === undefined) return 'Moved the pointer over the page'
+  return `Moved the pointer to ${String(args.x)}, ${String(args.y)}`
+}
+
+/**
  * Name an element the way a snapshot line names it.
  * @param element - the element an action reported, when it named one.
  * @returns the element as role and quoted name, or a neutral stand-in.
@@ -1982,22 +2473,13 @@ function describeElement(element: ActionReport['element']): string {
  *
  * Used for the progress label a cancelled call reports, which has to say what
  * was being attempted before anything resolved — so it describes the request,
- * not the element, and a locator reads as the question the caller wrote.
- * @param args - the call's arguments, for the ref form.
+ * not the element, and a locator reads as the question the caller wrote. That
+ * is the same phrase a refusal uses (see `describeLocator`), including the
+ * index: one vocabulary, whichever way the element was named.
  * @param target - what the call resolved its arguments to.
  * @returns the element as a short phrase.
  */
-function describeTarget(
-  args: { readonly ref?: string },
-  target: ElementTarget,
-): string {
+function describeTarget(target: ElementTarget): string {
   if (typeof target === 'string') return target
-  if (target.selector !== undefined) return `selector ${JSON.stringify(target.selector)}`
-  if (target.text !== undefined) return `text ${JSON.stringify(target.text)}`
-  if (target.role !== undefined) {
-    return target.name === undefined
-      ? `role ${target.role}`
-      : `${target.role} ${JSON.stringify(target.name)}`
-  }
-  return args.ref ?? 'the element'
+  return describeLocator(target)
 }

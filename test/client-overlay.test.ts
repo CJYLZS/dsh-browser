@@ -141,7 +141,10 @@ test('a late mark arriving prunes what expired while nothing was drawing', () =>
 
 test('a cursor frame is read strictly, so a wrong field is dropped rather than drawn', () => {
   assert.deepEqual(readCursor({ kind: 'click', x: 0.25, y: 0.5 }), { kind: 'click', x: 0.25, y: 0.5 })
-  assert.equal(readCursor({ kind: 'hover', x: 0.25, y: 0.5 }), undefined)
+  // A pointer that arrived without pressing is drawn by the pane too: it is the
+  // mark a hover leaves, and it is not a press.
+  assert.deepEqual(readCursor({ kind: 'hover', x: 0.25, y: 0.5 }), { kind: 'hover', x: 0.25, y: 0.5 })
+  assert.equal(readCursor({ kind: 'scroll', x: 0.25, y: 0.5 }), undefined)
   assert.equal(readCursor({ kind: 'click', x: '0.25', y: 0.5 }), undefined)
   assert.equal(readCursor({ kind: 'click', x: 0.25 }), undefined)
   assert.equal(readCursor({ kind: 'click', x: Number.NaN, y: 0.5 }), undefined)

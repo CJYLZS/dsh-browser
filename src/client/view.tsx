@@ -267,7 +267,17 @@ function CursorMarker({ mark }: { readonly mark: CursorMark }): ReactElement {
       if (element === null || typeof element.animate !== 'function') return
       running.push(element.animate(keyframes, options))
     }
-    if (mark.kind === 'type') {
+    if (mark.kind === 'hover') {
+      // A hover is a pointer arriving, not a press: the dot appears where it
+      // landed and fades, and nothing expands from it — a ripple here would say
+      // something was pressed, which is the one thing a hover did not do.
+      play(dotRef.current, [
+        { opacity: 0 },
+        { opacity: 1, offset: 0.25 },
+        { opacity: 1, offset: 0.7 },
+        { opacity: 0 },
+      ], { duration: MARKER_TTL_MS, easing: 'ease-out' })
+    } else if (mark.kind === 'type') {
       // A field taking text is not a press: one soft ring that swells a little
       // and fades, so "the agent is writing here" reads without reading as a click.
       play(ringRef.current, [
@@ -302,7 +312,9 @@ function CursorMarker({ mark }: { readonly mark: CursorMark }): ReactElement {
   }, [mark.kind])
   return (
     <div style={{ ...style.markerAnchor, left: `${String(mark.left)}px`, top: `${String(mark.top)}px` }}>
-      <span ref={ringRef} style={{ ...style.markerRing, ...mark.kind === 'type' ? style.markerRingSoft : {} }} />
+      {mark.kind === 'hover'
+        ? null
+        : <span ref={ringRef} style={{ ...style.markerRing, ...mark.kind === 'type' ? style.markerRingSoft : {} }} />}
       {mark.kind === 'double' ? <span ref={echoRef} style={style.markerRing} /> : null}
       {mark.kind === 'type' ? null : <span ref={dotRef} style={style.markerDot} />}
     </div>
