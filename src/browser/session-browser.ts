@@ -5641,6 +5641,16 @@ export class SessionBrowser implements SessionParticipant {
   async close(): Promise<void> {
     await this.closeStream()
     this.forgetOwnState()
+    // The lifecycle state belongs to the process, and several conversations can
+    // share it. This conversation leaving is not the browser going away: only the
+    // last one out decides that, in `SharedBrowser.leave`. Writing `closed` here
+    // would mark a browser the survivors are still using as gone, and their next
+    // request would start a second process over the one already holding the
+    // profile.
+    if (this.host.refCount > 1) {
+      this.publish()
+      return
+    }
     this.setState('closed')
   }
 

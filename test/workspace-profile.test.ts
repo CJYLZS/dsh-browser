@@ -16,7 +16,7 @@ import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
 import { BrowserPool } from '../src/browser/pool.ts'
 import { chooseProfile, DEFAULT_PROFILE_BASE, profileBaseOf } from '../src/browser/profile-choice.ts'
 import { workspaceProfileDirFor } from '../src/browser/profile.ts'
-import { workspaceProfileBase, type WorkspaceFacts } from '../src/browser/workspace.ts'
+import { workspaceOf, workspaceProfileBase, type WorkspaceFacts } from '../src/browser/workspace.ts'
 import { fakeLauncher, type FakeLaunch } from './support/browser.ts'
 
 /** A silent logger. */
@@ -482,4 +482,159 @@ test('a relative profile directory is refused where it is used, not where it is 
       lookupOf([WORKSPACE]),
     ), absolute)
   }
+})
+
+/**
+ * A context whose optional services are whatever a case mounted.
+ * @param services - the service names and the faces they answer with.
+ * @returns the context.
+ */
+function contextWith(services: Record<string, unknown>): Context {
+  return { get: (name: string) => services[name] } as unknown as Context
+}
+
+/** One session, as `ctx.sessions` reports it while this process has it open. */
+type HeaderTable = Record<string, {
+  readonly header?: { readonly origin?: string; readonly parentSession?: string }
+}>
+
+/**
+ * A context with a workspace registry and a live session store.
+ * @param headers - the sessions the process has open, by id.
+ * @param workspaces - the workspaces that exist.
+ * @returns the context.
+ */
+function contextFor(
+  headers: HeaderTable,
+  workspaces: readonly WorkspaceFacts[] = [WORKSPACE, OTHER],
+): Context {
+  return contextWith({
+    workspaceRegistry: { list: () => workspaces },
+    sessions: { get: (sessionId: string) => headers[sessionId] },
+  })
+}
+
+test('a session the registry accounts for needs no session header read', () => {
+  // The fast path: a top-level conversation is in `sessionIds`, so the store is
+  // never asked. This is the only resolution a composition without a session
+  // store can perform, and it must keep working on its own.
+  const ctx = contextWith({ workspaceRegistry: { list: () => [WORKSPACE, OTHER] } })
+  assert.equal(workspaceOf(ctx, 'session-a'), WORKSPACE)
+  assert.equal(workspaceOf(ctx, 'session-c'), OTHER)
+  assert.equal(workspaceOf(ctx, 'session-nowhere'), undefined)
+})
+
+test('a subagent inherits the workspace of the conversation that spawned it', () => {
+  const ctx = contextFor({ 'sub-1': { header: { origin: 'subagent', parentSession: 'session-a' } } })
+  assert.equal(workspaceOf(ctx, 'sub-1'), WORKSPACE)
+})
+
+test('a nested subagent inherits the workspace of its ancestor', () => {
+  // A subagent can spawn one of its own; the registry accounts for neither, so
+  // the walk has to keep going until it reaches the conversation that owns them.
+  const ctx = contextFor({
+    child: { header: { origin: 'subagent', parentSession: 'session-a' } },
+    grandchild: { header: { origin: 'subagent', parentSession: 'child' } },
+  })
+  assert.equal(workspaceOf(ctx, 'grandchild'), WORKSPACE)
+})
+
+test('a subagent resolves through a parent this process does not have open', () => {
+  // A workspace browser outlives the conversation that created it, and the
+  // subagent may still be running after its parent was disposed. Its parent is
+  // checked against `sessionIds` before its header is read, so an unloaded
+  // parent is still a workspace the child can point at.
+  const ctx = contextFor({ 'sub-2': { header: { origin: 'subagent', parentSession: 'session-a' } } })
+  assert.equal(workspaceOf(ctx, 'sub-2'), WORKSPACE)
+})
+
+test('a fork that merely carries a parent does not inherit its workspace', () => {
+  // `branch`/fork conversations set `parentSession` without being subagents.
+  // They are their own conversation, started where the user started it, and
+  // overriding that with the source conversation's project would put a browser
+  // into a project the user did not open it in.
+  for (const origin of [undefined, 'user']) {
+    const header = { ...(origin === undefined ? {} : { origin }), parentSession: 'session-a' }
+    const ctx = contextFor({ fork: { header } })
+    assert.equal(workspaceOf(ctx, 'fork'), undefined, String(origin))
+  }
+})
+
+test('a cyclic parent chain ends as a refusal rather than spinning', () => {
+  const twoStep = contextFor({
+    a: { header: { origin: 'subagent', parentSession: 'b' } },
+    b: { header: { origin: 'subagent', parentSession: 'a' } },
+  })
+  assert.equal(workspaceOf(twoStep, 'a'), undefined)
+  const selfCycle = contextFor({ a: { header: { origin: 'subagent', parentSession: 'a' } } })
+  assert.equal(workspaceOf(selfCycle, 'a'), undefined)
+})
+
+test('a subagent whose lineage cannot be read is a refusal, not an error', () => {
+  // Three ways the parent cannot answer: no store is mounted, the store throws,
+  // and the header names no parent. None of them may turn a browser request into
+  // an exception from inside the workspace resolver.
+  const withoutStore = contextWith({ workspaceRegistry: { list: () => [WORKSPACE] } })
+  assert.equal(workspaceOf(withoutStore, 'sub-1'), undefined)
+
+  const throwing = contextWith({
+    workspaceRegistry: { list: () => [WORKSPACE] },
+    sessions: { get: () => { throw new Error('the session store is closed') } },
+  })
+  assert.equal(workspaceOf(throwing, 'sub-1'), undefined)
+
+  const noParent = contextFor({ 'sub-1': { header: { origin: 'subagent', parentSession: '' } } })
+  assert.equal(workspaceOf(noParent, 'sub-1'), undefined)
+})
+
+test('a subagent shares its parent\'s browser through the real workspace lookup', async () => {
+  // No `lookup` override: the pool resolves through `ctx`, as the plugin does.
+  // This is the defect that motivated the walk — a subagent was refused with
+  // "not accounted to any workspace" in a mode whose whole point is one browser
+  // per project.
+  const ctx = contextFor({ 'sub-1': { header: { origin: 'subagent', parentSession: 'session-a' } } })
+  const launch = fakeLauncher()
+  const pool = new BrowserPool(
+    plainConfig(Config({ profileMode: 'workspace', debugPortMin: 9400, debugPortMax: 9405 })),
+    logger,
+    launch.launch,
+    async () => true,
+    ctx,
+  )
+
+  const parent = pool.get('session-a')
+  const subagent = pool.get('sub-1')
+  await parent.ensure()
+  await subagent.ensure()
+
+  assert.equal(launch.browsers.length, 1, 'the subagent started a browser of its own')
+  assert.equal(pool.size, 1)
+  assert.equal(pool.sessionCount, 2)
+  assert.equal(parent.status().debugPort, 9400)
+  assert.equal(subagent.status().debugPort, 9400, 'the subagent got a port of its own')
+  assert.equal(parent.status().browserId, WORKSPACE.id)
+  assert.equal(subagent.status().browserId, WORKSPACE.id)
+
+  const pageOfParent = await parent.openPage({ url: 'https://example.test/parent' })
+  const pageOfSub = await subagent.openPage({ url: 'https://example.test/sub' })
+  assert.ok(pageOfParent?.targetId !== undefined)
+  assert.ok(pageOfSub?.targetId !== undefined)
+
+  await pool.dispose('sub-1')
+
+  assert.equal(pool.peek('sub-1'), undefined)
+  assert.equal(pool.size, 1, 'the shared browser went away with the subagent')
+  assert.equal(launch.browsers.length, 1, 'disposing the subagent started or stopped a process')
+  assert.equal(launch.browsers[0]?.closed, false, 'disposing the subagent closed the shared browser')
+  const closed = launch.browsers[0]?.pages.find(page => page.targetId === pageOfSub.targetId)
+  const survivor = launch.browsers[0]?.pages.find(page => page.targetId === pageOfParent.targetId)
+  assert.equal(closed?.closed, true, 'the subagent\'s page outlived it')
+  assert.equal(survivor?.closed, false, 'the parent\'s page was closed with the subagent')
+  assert.equal(parent.status().tabs.some(tab => tab.targetId === pageOfParent.targetId), true)
+  // The parent keeps its browser: a page it opens afterwards lands in the same
+  // process, with no relaunch in between.
+  const later = await parent.openPage({ url: 'https://example.test/later' })
+  assert.ok(later?.targetId !== undefined)
+  assert.equal(launch.browsers.length, 1)
+  assert.equal(parent.status().tabs.some(tab => tab.targetId === later.targetId), true)
 })
