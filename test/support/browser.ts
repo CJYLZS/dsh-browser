@@ -64,6 +64,31 @@ export interface FakePage {
   /** Whether `page.close()` has been called. */
   readonly closed: boolean
   /**
+   * What every file chooser this page opened was handed, in order.
+   *
+   * A chooser belongs to the browser process, so it is not a page event a page
+   * can read; this is the record the code under test leaves by calling
+   * `setFiles` on the object `waitForEvent('filechooser')` resolves.
+   */
+  readonly chosenFiles: string[][]
+  /**
+   * Resolve the way `page.waitForEvent` does.
+   * @param event - event name, e.g. `filechooser`.
+   * @param options - Playwright's `{ timeout }`.
+   * @returns the payload the next `emit` delivers.
+   */
+  waitForEvent(event: string, options?: { readonly timeout?: number }): Promise<unknown>
+  /**
+   * The file chooser a press would announce.
+   * @param multiple - whether the chooser says the input takes several files.
+   * @returns the object `waitForEvent('filechooser')` resolves to.
+   */
+  fileChooser(multiple?: boolean): {
+    setFiles(chosen: string | string[]): Promise<void>
+    isMultiple(): boolean
+    element(): unknown
+  }
+  /**
    * This page's main frame, as `page.on('framenavigated', …)` reports one.
    *
    * A subscriber has to be able to tell the document's own navigation from an
@@ -199,6 +224,7 @@ export function fakeLauncher(): FakeLaunch {
     function createPage(url: string): FakePage {
       const handlers = new Map<string, ((...args: unknown[]) => void)[]>()
       const cdp = fakeCdp()
+      const chosenFiles: string[][] = []
       let pageClosed = false
       // One document per page, until the page goes somewhere else: the reports
       // read state through the document probe (see `stateOf`), which answers
@@ -253,6 +279,25 @@ export function fakeLauncher(): FakeLaunch {
         },
         evaluate: async () => record.userAgent,
         isClosed: () => pageClosed,
+        // Playwright's own wait is an event with a deadline. The fake delivers
+        // whatever a test emits and rejects after the timeout, which is what a
+        // chooser that never opens has to look like.
+        waitForEvent: (event: string, options?: { readonly timeout?: number }) => new Promise((resolve, reject) => {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const listener = (payload: unknown): void => {
+            if (timer !== undefined) clearTimeout(timer)
+            handlers.set(event, (handlers.get(event) ?? []).filter(entry => entry !== listener))
+            resolve(payload)
+          }
+          handlers.set(event, [...handlers.get(event) ?? [], listener])
+          const timeout = options?.timeout
+          if (timeout !== undefined) {
+            timer = setTimeout(() => {
+              handlers.set(event, (handlers.get(event) ?? []).filter(entry => entry !== listener))
+              reject(new Error(`Timeout ${String(timeout)}ms exceeded while waiting for event "${event}"`))
+            }, timeout)
+          }
+        }),
         on: (event: string, listener: (...args: unknown[]) => void) => {
           handlers.set(event, [...handlers.get(event) ?? [], listener])
         },
@@ -268,9 +313,17 @@ export function fakeLauncher(): FakeLaunch {
         url,
         userAgent: config.headless ? HEADLESS_UA : HEADFUL_UA,
         get closed() { return pageClosed },
+        chosenFiles,
         emit: (event, ...args) => {
           for (const listener of handlers.get(event) ?? []) listener(...args)
         },
+        fileChooser: (multiple = true) => ({
+          setFiles: async (chosen: string | string[]) => {
+            chosenFiles.push(Array.isArray(chosen) ? [...chosen] : [chosen])
+          },
+          isMultiple: () => multiple,
+          element: () => record.page,
+        }),
         dialog: (type, message, defaultValue = '') => {
           let handled: 'accepted' | 'dismissed' | undefined
           let answer: string | undefined

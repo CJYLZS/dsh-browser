@@ -7,6 +7,9 @@
  * assert is the protocol calls the browser would make.
  */
 import assert from 'node:assert/strict'
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
@@ -15,12 +18,15 @@ import {
   SessionBrowser,
   actionReadback,
   contentEditableProbe,
+  pasteFilesExpression,
   pasteProbe,
   readbackProbe,
   selectFocusedProbe,
   selectorProbe,
+  stripHtml,
   typedProbe,
 } from '../src/browser/session-browser.ts'
+import { PASTE_FILE_MAX_BYTES } from '../src/browser/upload.ts'
 import { formatPageInfo } from '../src/browser/page-info.ts'
 import { fakeLauncher, HEADFUL_UA, type FakeLaunch, type FakePage } from './support/browser.ts'
 
@@ -2602,6 +2608,424 @@ test('a >>> selector is one the page can be asked, and is walked like any other'
   assert.equal(page.cdp.method('Input.dispatchMouseEvent').length, 3)
 })
 
+// ---- Pasting rich text, and uploading local files -----------------------
+//
+// Two things a page can receive that are not keystrokes: markup on a paste
+// event, and files. Both are built inside the page, so what these assert is the
+// shape of the event and the protocol calls around it.
+
+/**
+ * A directory of real files for an upload.
+ * @returns the directory and two small files with distinct names and bytes.
+ */
+async function uploadFixtures(): Promise<{ dir: string; a: string; b: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-browser-upload-test-'))
+  const a = join(dir, 'cover.png')
+  const b = join(dir, 'photo.jpg')
+  await writeFile(a, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]))
+  await writeFile(b, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x02]))
+  return { dir, a, b }
+}
+
+test('paste mode keeps what the field holds unless clear is asked for', async () => {
+  // The trap this pins: a second `mode: "paste"` into a rich-text editor used to
+  // run the clear first and delete the blocks and images an earlier call had put
+  // there. A paste goes where the caret is; only an explicit clear replaces.
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'handled' } }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.type('e1', 'more', { mode: 'paste' })
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.equal(
+    evaluations.some(expression => expression.includes('.select?.()')),
+    false,
+    'a paste cleared the field the caret was in',
+  )
+  assert.deepEqual(page.cdp.method('Input.dispatchKeyEvent'), [], 'a paste ran the select-all clear')
+})
+
+test('an explicit clear still clears before a paste', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+    const expression = String(params['expression'] ?? '')
+    if (expression.includes('performance.timeOrigin')) {
+      return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+    }
+    if (expression.includes('ClipboardEvent')) return { result: { value: 'handled' } }
+    return { result: { value: 'evaluated' } }
+  })
+  await browser.type('e1', 'replacement', { mode: 'paste', clear: true })
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.ok(
+    evaluations.some(expression => expression.includes('.select?.()')),
+    'clear: true was ignored for a paste',
+  )
+})
+
+test('typing still clears by default, so the paste default did not change it', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  await browser.type('e1', 'typed')
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.ok(evaluations.some(expression => expression.includes('.select?.()')))
+})
+
+test('html is refused unless the call is a paste', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  await assert.rejects(
+    () => browser.type('e1', 'x', { html: '<p>x</p>' }),
+    /html without mode: "paste"/,
+  )
+  await assert.rejects(
+    () => browser.type('e1', 'x', { mode: 'type', html: '<p>x</p>' }),
+    /html without mode: "paste"/,
+  )
+  assert.deepEqual(page.cdp.method('DOM.focus'), [], 'a refused call touched the page')
+})
+
+test('a paste with html offers both formats and falls back to the markup\'s words', async () => {
+  const { browser, page } = await started()
+  await browser.snapshot()
+  await browser.type('e1', '', { mode: 'paste', html: '<h2>Title</h2><p><strong>bold</strong></p>' })
+  const evaluations = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  const paste = evaluations.find(expression => expression.includes('ClipboardEvent'))
+  assert.ok(paste !== undefined, 'paste mode inserted the characters without offering a paste')
+  assert.match(String(paste), /'text\/html'/)
+  assert.match(String(paste), /'text\/plain'/)
+  assert.equal(String(paste).includes(JSON.stringify('<h2>Title</h2><p><strong>bold</strong></p>')), true)
+  // The plain half is the markup's own words, which is what a page with no
+  // paste handler receives and what the readback is compared against.
+  assert.equal(String(paste).includes(JSON.stringify('Title\nbold')), true)
+  assert.deepEqual(page.cdp.method('Input.insertText'), [{ method: 'Input.insertText', params: { text: 'Title\nbold' } }])
+  const scratch = page.cdp.method('Runtime.evaluate').map(call => String(call.params.expression))
+  assert.equal(scratch.some(expression => expression.includes('.select?.()')), false, 'an html paste cleared the field')
+})
+
+test('stripHtml keeps the words and the block boundaries', () => {
+  assert.equal(
+    stripHtml('<h2>Title</h2><p>Hello <strong>bold</strong> &amp; <a href="#x">linked</a></p>'),
+    'Title\nHello bold & linked',
+  )
+  assert.equal(stripHtml('<p>one</p><p>two</p><ul><li>a</li><li>b</li></ul>'), 'one\ntwo\na\nb')
+  assert.equal(stripHtml('<script>alert(1)</script><p>safe</p>'), 'safe')
+  assert.equal(stripHtml('<p>line<br>break</p>'), 'line\nbreak')
+})
+
+test('the paste probe puts markup beside the text on the event\'s own clipboard', () => {
+  const handed = runPasteProbe('Title\nbold', {
+    prevent: true,
+    html: '<h2>Title</h2><p><strong>bold</strong></p>',
+  })
+  const event = handed.events[0]
+  assert.equal(event?.clipboardData?.data.get('text/html'), '<h2>Title</h2><p><strong>bold</strong></p>')
+  assert.equal(event?.clipboardData?.data.get('text/plain'), 'Title\nbold')
+})
+
+test('the file paste probe builds real files and dispatches one paste event', () => {
+  // The probe runs in a page, so this drives it against just enough of one: a
+  // `DataTransfer` that keeps what is added, a `File` that keeps its bytes, and
+  // an event type that keeps the payload. The bytes have to survive base64.
+  const events: { type: string; clipboardData: { files: { name: string; type?: string; parts: unknown[] }[] } }[] = []
+  class FakeDataTransfer {
+    readonly files: { name: string; type?: string; parts: unknown[] }[] = []
+    readonly items = { add: (file: { name: string; type?: string; parts: unknown[] }): void => { this.files.push(file) } }
+  }
+  class FakeEvent {
+    readonly type: string
+    readonly clipboardData: FakeDataTransfer
+    defaultPrevented = false
+    constructor(type: string, init: { clipboardData: FakeDataTransfer }) {
+      this.type = type
+      this.clipboardData = init.clipboardData
+    }
+    preventDefault(): void { this.defaultPrevented = true }
+  }
+  class FakeFile {
+    readonly parts: unknown[]
+    readonly name: string
+    readonly type: string | undefined
+    constructor(parts: unknown[], name: string, options?: { type?: string }) {
+      this.parts = parts
+      this.name = name
+      this.type = options?.type
+    }
+  }
+  const element = {
+    nodeType: 1,
+    dispatchEvent: (event: FakeEvent) => { events.push(event); return true },
+  }
+  const payloads = [{ name: 'pixel.png', mime: 'image/png', base64: Buffer.from([0x89, 0x50, 0x4e]).toString('base64') }]
+  const run = new Function(
+    'globalThis',
+    'DataTransfer',
+    'ClipboardEvent',
+    'File',
+    `return (${pasteFilesExpression(payloads)})`,
+  ) as unknown as (globalThis: unknown, data: unknown, event: unknown, file: unknown) => unknown
+  run({ document: { activeElement: element, body: element } }, FakeDataTransfer, FakeEvent, FakeFile)
+  assert.equal(events.length, 1, 'no paste event was dispatched')
+  assert.equal(events[0]?.type, 'paste')
+  const file = events[0]?.clipboardData.files[0]
+  assert.equal(file?.name, 'pixel.png')
+  assert.equal(file?.type, 'image/png')
+  assert.deepEqual([...(file?.parts[0] as Uint8Array)], [0x89, 0x50, 0x4e])
+})
+
+test('upload input mode sets two files on a hidden file input, in order', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    // A hidden `<input type="file">` is not in the accessibility tree at all, so
+    // the selector walk is how a caller names it; the press machinery is never
+    // asked where its box is.
+    answerSelectors(page, { 'input[type=file]': [85] })
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'file', multiple: true } } })
+    const report = await browser.upload([files.a, files.b], {
+      mode: 'input',
+      target: { selector: 'input[type=file]' },
+    })
+    assert.deepEqual(page.cdp.method('DOM.setFileInputFiles')[0]?.params, {
+      backendNodeId: 85,
+      files: [files.a, files.b],
+    })
+    assert.equal(report.mode, 'input')
+    assert.deepEqual(report.files.map(file => [file.name, file.mime, file.bytes]), [
+      ['cover.png', 'image/png', 5],
+      ['photo.jpg', 'image/jpeg', 5],
+    ])
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload input mode refuses two files for an input without multiple', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    answerSelectors(page, { 'input[type=file]': [85] })
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'file' } } })
+    await assert.rejects(
+      () => browser.upload([files.a, files.b], { mode: 'input', target: { selector: 'input[type=file]' } }),
+      /does not accept more than one file/,
+    )
+    assert.deepEqual(page.cdp.method('DOM.setFileInputFiles'), [], 'two files were silently reduced to one')
+    assert.equal((await browser.upload([files.a], {
+      mode: 'input',
+      target: { selector: 'input[type=file]' },
+    })).files.length, 1)
+    assert.deepEqual(page.cdp.method('DOM.setFileInputFiles')[0]?.params, {
+      backendNodeId: 85,
+      files: [files.a],
+    })
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload input mode refuses a control that is not a file input', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    await browser.snapshot()
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'not-input', tag: 'button' } } })
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'input', target: 'e2' }),
+      /is a <button>, not an <input type="file">/,
+    )
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'not-file', type: 'text' } } })
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'input', target: 'e2' }),
+      /is an <input\[type="text"\]>/,
+    )
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'disabled' } } })
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'input', target: 'e2' }),
+      /is disabled/,
+    )
+    assert.deepEqual(page.cdp.method('DOM.setFileInputFiles'), [])
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload input mode reaches a file input through a shadow boundary', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    answerSelectors(page, { 'shreddit-composer >>> input[type=file]': [86] })
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'file', multiple: false } } })
+    await browser.upload([files.a], {
+      mode: 'input',
+      target: { selector: 'shreddit-composer >>> input[type=file]' },
+    })
+    assert.deepEqual(page.cdp.method('DOM.setFileInputFiles')[0]?.params, {
+      backendNodeId: 86,
+      files: [files.a],
+    })
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload refuses a file that does not exist before touching the page', async () => {
+  const { browser, page } = await started()
+  const missing = join(tmpdir(), `dsh-browser-missing-${String(Date.now())}.png`)
+  await assert.rejects(
+    () => browser.upload([missing], { mode: 'input', target: { selector: 'input[type=file]' } }),
+    /does not exist/,
+  )
+  await assert.rejects(
+    () => browser.upload([tmpdir()], { mode: 'input', target: { selector: 'input[type=file]' } }),
+    /is not a regular file/,
+  )
+  await assert.rejects(
+    () => browser.upload([], { mode: 'input', target: { selector: 'input[type=file]' } }),
+    /needs at least one file/,
+  )
+  assert.deepEqual(page.cdp.method('Runtime.evaluate'), [], 'a missing file was looked for in the page')
+  assert.deepEqual(page.cdp.method('DOM.setFileInputFiles'), [])
+})
+
+test('upload chooser mode catches the chooser a press opens', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    await browser.snapshot()
+    const chooser = page.fileChooser(true)
+    page.cdp.answers.set('Input.dispatchMouseEvent', (params: Record<string, unknown>) => {
+      if (params['type'] === 'mousePressed') page.emit('filechooser', chooser)
+      return {}
+    })
+    const report = await browser.upload([files.a], { mode: 'chooser', target: 'e2', timeoutMs: 500 })
+    assert.deepEqual(page.chosenFiles, [[files.a]])
+    assert.equal(report.mode, 'chooser')
+    assert.equal(page.cdp.method('Input.dispatchMouseEvent').length, 3)
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload chooser mode names the budget when no chooser opens', async () => {
+  const { browser } = await started()
+  const files = await uploadFixtures()
+  try {
+    await browser.snapshot()
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'chooser', target: 'e2', timeoutMs: 40 }),
+      /no file chooser opened within 40 ms/,
+    )
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('a chooser listener does not become an unhandled rejection when the press is refused', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    await browser.snapshot()
+    // The press is refused for a reason that has nothing to do with choosers;
+    // an unawaited listener would surface as an unhandled rejection and fail a
+    // process the call had already answered with a refusal.
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { ok: false } } })
+    await assert.rejects(
+      () => browser.upload([files.a], { mode: 'chooser', target: 'e2', timeoutMs: 60 }),
+      /no visible box/,
+    )
+    assert.deepEqual(page.chosenFiles, [], 'a refused press still handed files to a chooser')
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload paste mode dispatches a paste carrying the file, with no URL to fetch', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    page.cdp.answers.set('Runtime.evaluate', (params: Record<string, unknown>) => {
+      const expression = String(params['expression'] ?? '')
+      if (expression.includes('performance.timeOrigin')) {
+        return { result: { value: { url: page.url, title: `title of ${page.url}`, origin: OBSERVED_ORIGIN } } }
+      }
+      if (expression.includes('ClipboardEvent')) {
+        return { result: { value: { kind: 'dispatched', files: 1, prevented: false } } }
+      }
+      return { result: { value: 'evaluated' } }
+    })
+    const report = await browser.upload([files.a], { mode: 'paste' })
+    const expression = page.cdp.method('Runtime.evaluate')
+      .map(call => String(call.params.expression))
+      .find(candidate => candidate.includes('ClipboardEvent'))
+    assert.ok(expression !== undefined, 'paste upload never offered a paste event')
+    assert.match(expression, /new DataTransfer\(\)/)
+    assert.match(expression, /new File\(/)
+    assert.equal(expression.includes(JSON.stringify('cover.png')), true)
+    assert.equal(expression.includes(JSON.stringify('image/png')), true)
+    assert.equal(
+      expression.includes(JSON.stringify(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]).toString('base64'))),
+      true,
+      'the bytes did not travel as base64',
+    )
+    assert.equal(expression.includes('fetch('), false)
+    assert.equal(expression.includes('http'), false)
+    assert.equal(report.mode, 'paste')
+    assert.equal(report.files[0]?.name, 'cover.png')
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('upload paste mode focuses the element it names and dispatches there', async () => {
+  const { browser, page } = await started()
+  const files = await uploadFixtures()
+  try {
+    answerSelectors(page, { '[contenteditable]': [77] })
+    page.cdp.answers.set('Runtime.callFunctionOn', { result: { value: { kind: 'dispatched', files: 1 } } })
+    const report = await browser.upload([files.a], {
+      mode: 'paste',
+      target: { selector: '[contenteditable]' },
+    })
+    assert.deepEqual(page.cdp.method('DOM.focus')[0]?.params, { backendNodeId: 77 })
+    const call = page.cdp.method('Runtime.callFunctionOn').at(-1)
+    assert.match(String(call?.params['functionDeclaration']), /ClipboardEvent/)
+    const args = call?.params['arguments'] as { value: { name: string; mime: string }[] }[]
+    assert.equal(args[0]?.value[0]?.name, 'cover.png')
+    assert.equal(args[0]?.value[0]?.mime, 'image/png')
+    assert.equal(report.files.length, 1)
+  } finally {
+    await rm(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('paste mode refuses a file over the 25 MiB limit before the page sees it', async () => {
+  const { browser, page } = await started()
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-browser-upload-big-'))
+  const big = join(dir, 'big.bin')
+  try {
+    // Sparse on purpose: the guard reads the size before any bytes, and a test
+    // that allocated 25 MiB would be paying for the limit rather than checking it.
+    const handle = await open(big, 'w')
+    await handle.truncate(PASTE_FILE_MAX_BYTES + 1)
+    await handle.close()
+    await assert.rejects(
+      () => browser.upload([big], { mode: 'paste' }),
+      /over the 25 MiB limit for mode: "paste"[\s\S]*mode: "input" or mode: "chooser"/,
+    )
+    assert.deepEqual(page.cdp.method('Runtime.evaluate'), [], 'an oversized file reached the page')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 /** A page with a hidden twin of one control: the `0x0` node a template leaves. */
 const HIDDEN_TWIN_TREE = {
   nodes: [
@@ -2826,13 +3250,15 @@ class FakeDataTransfer {
  * Run the paste probe against a fake page.
  * @param value - the text to offer as a paste.
  * @param options - whether the page takes the paste, whether its editing command
- * succeeds, and whether there is anything focused.
+ * succeeds, whether there is anything focused, and the markup to offer beside
+ * the text.
  * @returns what the probe answered, the events it dispatched, and the editing commands it ran.
  */
 function runPasteProbe(value: string, options: {
   prevent?: boolean
   insert?: boolean
   focused?: boolean
+  html?: string
 } = {}): { answer: unknown; events: FakeClipboardEvent[]; commands: { command: string; text: string }[] } {
   const events: FakeClipboardEvent[] = []
   const commands: { command: string; text: string }[] = []
@@ -2850,7 +3276,7 @@ function runPasteProbe(value: string, options: {
       return options.insert !== false
     },
   }
-  return { answer: runInPage(pasteProbe(value), document), events, commands }
+  return { answer: runInPage(pasteProbe(value, options.html), document), events, commands }
 }
 
 /**

@@ -49,6 +49,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime, { RUN_CODE_NAME, jsonSchemaToTs } from '@deepseek-ai/dsh-tools'
@@ -88,6 +89,9 @@ const METRICS = {
   cssContentSize: { width: 1280, height: 1440 },
 }
 
+/** The fixture the upload call reads: a real file this repository ships. */
+const UPLOAD_FIXTURE = fileURLToPath(new URL('./support/browser.ts', import.meta.url))
+
 /**
  * One lossless-JSON call per tool, in the order a single program must make them.
  *
@@ -106,6 +110,7 @@ const PTC_CALLS: Readonly<Record<string, unknown>> = {
   browser_snapshot: {},
   browser_click: { ref: 'e2' },
   browser_type: { ref: 'e1', value: 'a@b.c' },
+  browser_upload: { mode: 'paste', files: [UPLOAD_FIXTURE] },
   browser_wait: { text: 'Send', timeoutMs: 200 },
   browser_console: {},
   browser_evaluate: { expression: '1 + 1' },
@@ -376,6 +381,28 @@ test('the visible tool surface is exactly the tools the PTC call table covers', 
   assert.deepEqual([...h.names].sort(), Object.keys(PTC_CALLS).sort())
 })
 
+test('the browser surface is ten tools, and upload declares the modes a program may pass', async () => {
+  const h = await ptcHarness()
+  // The count is stated once, here: the set assertion above already fails when a
+  // tool arrives without a PTC call, and this says how many there are so a
+  // doc's "n tools" sentence has a number to agree with.
+  assert.equal(h.names.length, 10, `the surface is ${h.names.join(', ')}`)
+  const upload = h.definitions.find(definition => definition.name === 'browser_upload')
+  assert.ok(upload !== undefined, 'browser_upload is not registered')
+  const parameters = upload.parameters as {
+    readonly properties: Record<string, { readonly type?: string; readonly enum?: readonly string[] }>
+    readonly required?: readonly string[]
+  }
+  assert.deepEqual(parameters.properties['mode']?.enum, ['input', 'chooser', 'paste'])
+  assert.equal(parameters.properties['files']?.type, 'array')
+  assert.deepEqual(parameters.required, ['files'])
+  const output = upload.output.schema as {
+    readonly properties: Record<string, unknown>
+  }
+  assert.ok(output.properties['mode'] !== undefined, 'an upload result does not say which mode it used')
+  assert.ok(output.properties['files'] !== undefined, 'an upload result does not list the files')
+})
+
 test('every tool name is a bare identifier the SDK can declare without quotes', async () => {
   const h = await ptcHarness()
   for (const name of h.names) {
@@ -530,6 +557,14 @@ test('one program can drive every tool, and each answers with a value', async ()
   assert.equal(answers.browser_click?.['ref'], 'e2')
   assert.equal(answers.browser_type?.['value'], 'a@b.c')
   assert.deepEqual(answers.browser_type?.['element'], { role: 'textbox', name: 'Email' })
+  // An upload answers with what it actually read, not only with what it was
+  // asked for: a program that branches on a file's size needs the resolved one.
+  assert.equal(answers.browser_upload?.['mode'], 'paste')
+  const uploaded = answers.browser_upload?.['files'] as { name?: string; path?: string; bytes?: number }[] | undefined
+  assert.equal(uploaded?.length, 1)
+  assert.equal(uploaded?.[0]?.path, UPLOAD_FIXTURE)
+  assert.equal(uploaded?.[0]?.name, 'browser.ts')
+  assert.ok((uploaded?.[0]?.bytes ?? 0) > 0)
   // A wait answers with a value a program branches on: whether it matched, and
   // how long it took to find out.
   assert.equal(answers.browser_wait?.['matched'], true)

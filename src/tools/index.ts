@@ -54,8 +54,11 @@ import type {
   ElementRef,
   SessionBrowser,
   TabSummary,
+  UploadReport,
   WaitCondition,
 } from '../browser/session-browser.ts'
+import { describeBytes } from '../browser/upload.ts'
+import { workspaceOf } from '../browser/workspace.ts'
 import { preview, shouldSpill, spillStoreOf, writeText, type SpillStore } from './spill.ts'
 import { assertImageRoute, attachmentStoreOf, imageRefOf, type ImageRef } from './attach.ts'
 
@@ -486,6 +489,38 @@ export function actionText(
 }
 
 /**
+ * One upload result as text: which way the files went in, what the page received,
+ * and the same account of the page every other action gives.
+ *
+ * The files are listed with their media type and size because the next question
+ * is always "did it take the right ones" — a page that resized an image or
+ * refused a format says so nowhere else. `mode` is named for the same reason: a
+ * chooser that caught the wrong dialog and a paste a page ignored both look like
+ * a quiet page, and only the mode tells the reader which one to look at.
+ * @param value - the upload a tool produced.
+ * @returns the text block a tool result renders.
+ */
+export function uploadText(value: UploadReport & { readonly tabs: readonly TabSummary[] }): string {
+  const count = value.files.length
+  const files = value.files
+    .map(file => `  ${file.name} (${file.mime}, ${describeBytes(file.bytes)}) — ${file.path}`)
+    .join('\n')
+  const where = value.element === undefined ? '' : ` into ${describeElement(value.element)}`
+  const subject = `Uploaded ${plural(count, '1 file', `${String(count)} files`)} with mode `
+    + `${JSON.stringify(value.mode)}${where}:\n${files}`
+  const title = value.title === '' ? '' : ` — ${JSON.stringify(value.title)}`
+  const covered = value.obstructed === undefined
+    ? ''
+    : `\nThe click was received by ${describeElement(value.obstructed)}, which is over the element the ref named.`
+  const recovered = value.recovered === true
+    ? '\nThe element had been replaced by the page; it was found again by its role and name.'
+    : ''
+  const asked = dialogsText(value.dialogs ?? [])
+  const dialogs = asked === '' ? '' : `\n${asked}`
+  return `${subject}\nPage: ${value.url}${title}\n${changedText(value)}${changesSaid(value)}${covered}${recovered}${dialogs}\n\n${tabsText(value.tabs)}`
+}
+
+/**
  * One snapshot result as text: where in the page it was taken, the tree itself,
  * where the rest of it went when it was too large to return, and any dialog the
  * page opened meanwhile.
@@ -720,6 +755,34 @@ const CONSOLE_PROPERTIES = {
   dropped: { type: 'integer', required: true },
   url: { type: 'string', required: true },
   title: { type: 'string', required: true },
+} as const
+
+/**
+ * The reported shape of one uploaded file.
+ *
+ * The path is the resolved one, so a caller that wrote a relative path still
+ * learns which file the page received; the media type and size are what it needs
+ * to verify the page took the right thing without asking for a screenshot.
+ */
+const UPLOAD_FILE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string', required: true },
+    path: { type: 'string', required: true },
+    mime: { type: 'string', required: true },
+    bytes: { type: 'integer', required: true },
+  },
+} as const
+
+/** The reported shape of what one upload did. */
+const UPLOAD_PROPERTIES = {
+  mode: { type: 'string', required: true, enum: ['input', 'chooser', 'paste'] },
+  files: {
+    type: 'array',
+    required: true,
+    items: UPLOAD_FILE_SCHEMA,
+  },
 } as const
 
 /** The reported shape of one element an action or a wait named. */
@@ -1418,8 +1481,9 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
       ...TARGET_ID_PARAMETER,
       value: { type: 'string', description: 'The text to insert; non-Latin text is inserted as characters, not keystrokes. This is the content, not a way to find the element — that is text.' },
       key: { type: 'string', description: 'Key or chord to press after the text, such as Enter, Escape, or Control+A.' },
-      clear: { type: 'boolean', description: 'Whether to replace the focused field\'s current content first; defaults to true, and needs an element to act on. An <input> or <textarea> is cleared by selecting its value; a contenteditable is cleared with select-all and Backspace, because it has no value to select.' },
+      clear: { type: 'boolean', description: 'Whether to replace the field\'s current content first; defaults to true for mode "type" and false for mode "paste", and needs an element to act on. A paste that cleared a rich-text editor first would delete the blocks and images an earlier call put there, which is why it appends at the caret unless clear: true is passed. An <input> or <textarea> is cleared by selecting its value; a contenteditable is cleared with select-all and Backspace, because it has no value to select.' },
       mode: { type: 'string', enum: ['type', 'paste'], description: 'How the text goes in. type (the default) inserts it as characters. paste offers it to the page as a paste event with the text on the event\'s own clipboard data, which is what rich-text editors (Draft.js, Lexical, ProseMirror) need: they keep their own document model and only commit blocks they parsed from a paste, so multi-line text keeps its paragraphs instead of collapsing into one. A page with no paste handler still gets the text, inserted the plain way.' },
+      html: { type: 'string', description: 'Rich-text markup to paste beside value, such as "<h2>Title</h2><p><strong>bold</strong></p>"; needs mode: "paste", and may be given without value. Both text/html and a plain-text rendering are put on the event\'s clipboard data, so an editor that understands markup renders it and one that does not still receives the words.' },
       ...DIALOG_PARAMETERS,
     },
     output: {
@@ -1444,10 +1508,16 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
     async execute(args, exec) {
       const browser = browserFor(pool, exec)
       const target = elementTarget(args, 'browser_type', { contentParameter: 'value' })
-      if (target === undefined && args.value === undefined && args.key === undefined) {
+      if (args.html !== undefined && args.mode !== 'paste') {
+        throw new Error(
+          'dsh-browser: browser_type was given html without mode: "paste"; html is the rich-text half '
+          + 'of a paste, so pass mode: "paste" or drop html',
+        )
+      }
+      if (target === undefined && args.value === undefined && args.key === undefined && args.html === undefined) {
         throw new Error(
           'dsh-browser: browser_type needs value to type, a key to press, or both; '
-          + 'with no element they go to whatever the page has focused',
+          + 'with no element they go to whatever the page has focused (and html needs mode: "paste")',
         )
       }
       const report = await cancelable(
@@ -1460,6 +1530,7 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
             ...args.clear === undefined ? {} : { clear: args.clear },
             ...args.key === undefined ? {} : { key: args.key },
             ...args.mode === undefined ? {} : { mode: args.mode },
+            ...args.html === undefined ? {} : { html: args.html },
             ...dialogOptions(args),
           })
         })
@@ -1474,6 +1545,86 @@ export function registerTools(ctx: Context, pool: BrowserPool): void {
     },
     timeoutMs: PAGE_TIMEOUT_MS,
   })), 'dsh-browser: browser_type')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: 'browser_upload',
+    description: 'Put local files into the page from their paths — an image, a PDF, any file a form or an editor takes. Nothing is fetched over the network and no URL is opened, so a strict Content-Security-Policy has nothing to block. Three modes cover the three shapes a page takes files in: input (the default) fills a hidden or visible <input type="file"> through the browser itself, and needs the input; chooser presses a button or control and catches the file chooser that press opens, and needs that control; paste reads the bytes and dispatches a paste event carrying real File objects at an element (or whatever the page has focused), and is the one mode that works on an editor with no file input at all. Files are paths, absolute or relative to the session workspace, checked before anything touches the page; mode "paste" carries the bytes through the page, so it refuses a file over 25 MiB and points at the other two modes. Reports the mode, each file\'s name, media type and size, and what the page changed.',
+    parameters: {
+      ...TARGET_PARAMETERS,
+      ...TARGET_ID_PARAMETER,
+      files: {
+        type: 'array',
+        required: true,
+        items: { type: 'string' },
+        description: 'Local files to upload, absolute or relative to the session workspace. Each must exist and be a regular file. The order is the order the page receives, which is how a gallery keeps its cover first.',
+      },
+      mode: {
+        type: 'string',
+        enum: ['input', 'chooser', 'paste'],
+        description: 'How the files go in. input (the default) sets them on an <input type="file">, hidden or not, named by the target. chooser presses the target and intercepts the file chooser that opens, for an editor whose button creates the input on the fly. paste dispatches a paste event with real File objects on the target, or on the focused element when no target is given; it needs no file input and no network, but carries the bytes through the page.',
+      },
+      timeoutMs: {
+        type: 'integer',
+        description: 'How long mode "chooser" waits for the browser to report a file chooser, in milliseconds; default 5000. Used only by that mode.',
+      },
+      ...DIALOG_PARAMETERS,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ...UPLOAD_PROPERTIES,
+          ...ACTION_PROPERTIES,
+          tabs: TABS_SCHEMA,
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: uploadText(value) }],
+    },
+    async execute(args, exec) {
+      const browser = browserFor(pool, exec)
+      const target = elementTarget(args, 'browser_upload')
+      const mode = args.mode ?? 'input'
+      if (mode !== 'paste' && target === undefined) {
+        throw new Error(
+          `dsh-browser: browser_upload in mode "${mode}" needs an element: pass a ref from `
+          + 'browser_snapshot, or role+name, text, or selector to find the input or the control to '
+          + 'press; only mode "paste" can go to whatever the page has focused',
+        )
+      }
+      if (args.files.length === 0) {
+        throw new Error('dsh-browser: browser_upload needs at least one file; nothing was uploaded')
+      }
+      // A relative path means what it means to the caller's own file tools: the
+      // session's workspace. A deployment with no workspace falls back to the
+      // process directory, which is the same starting point those tools use.
+      const workspace = exec.agent?.id === undefined ? undefined : workspaceOf(ctx, exec.agent.id)
+      const report = await cancelable(
+        browser,
+        exec.signal,
+        `uploading ${plural(args.files.length, '1 file', `${String(args.files.length)} files`)} with mode `
+          + `"${mode}"${target === undefined ? '' : ` to ${describeTarget(args, target)}`}`,
+        async () => {
+          await actOnPage(browser, args.targetId)
+          return await browser.upload(args.files, {
+            mode,
+            ...target === undefined ? {} : { target },
+            ...args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs },
+            ...workspace === undefined ? {} : { baseDir: workspace.path },
+            ...dialogOptions(args),
+          })
+        })
+      const { mode: reported, files, ...rest } = report
+      return {
+        mode: reported,
+        files: files.map(file => ({ name: file.name, path: file.path, mime: file.mime, bytes: file.bytes })),
+        ...asResult(rest),
+        changed: [...rest.changed],
+        tabs: [...browser.status().tabs],
+      }
+    },
+    timeoutMs: PAGE_TIMEOUT_MS,
+  })), 'dsh-browser: browser_upload')
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'browser_screenshot',

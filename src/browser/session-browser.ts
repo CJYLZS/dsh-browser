@@ -66,6 +66,13 @@ import {
 } from './locate.ts'
 import { startScreencast, type MirrorFrame } from './screencast.ts'
 import { dispatchInput, scaleToViewport, type InputMessage, type MouseButton } from './input.ts'
+import {
+  readPastePayloads,
+  resolveUploadFiles,
+  type PastePayload,
+  type UploadFile,
+  type UploadMode,
+} from './upload.ts'
 
 /** One page the browser holds open, as a tool or a viewer describes it. */
 export interface TabSummary {
@@ -201,6 +208,35 @@ const CONSOLE_TEXT_MAX = 500
 
 /** Longest an action waits for a page to stop changing. */
 const SETTLE_MAX_MS = 3_000
+
+/**
+ * How long `mode: 'chooser'` waits for the browser to report a file chooser.
+ *
+ * A chooser is opened by a press, so it arrives within the same gesture; five
+ * seconds is long enough for a page that creates the input from a promise and
+ * short enough that a control which never opens one says so while the caller is
+ * still reading the result. A caller can name its own budget.
+ */
+const CHOOSER_TIMEOUT_MS = 5_000
+
+/** The most a caller may ask `mode: 'chooser'` to wait, in milliseconds. */
+const CHOOSER_TIMEOUT_MAX_MS = 30_000
+
+/**
+ * The budget a chooser gets, from the caller's option or the default.
+ * @param asked - what the caller asked for, when it asked.
+ * @returns a positive budget, capped at {@link CHOOSER_TIMEOUT_MAX_MS}.
+ * @throws {Error} when the requested budget is not a positive number.
+ */
+function chooserBudget(asked: number | undefined): number {
+  const value = asked ?? CHOOSER_TIMEOUT_MS
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(
+      `dsh-browser: browser_upload mode "chooser" needs a positive timeoutMs, not ${String(value)}`,
+    )
+  }
+  return Math.min(value, CHOOSER_TIMEOUT_MAX_MS)
+}
 
 /**
  * How long one attempt to stop a cancelled call's page is given.
@@ -650,6 +686,40 @@ export type ElementTarget = string | Locator
  * whole blocks they parsed themselves.
  */
 export type TypingMode = 'type' | 'paste'
+
+/**
+ * What one upload did, in the words the mode it used calls for.
+ *
+ * The files are the ones the call resolved, with the media type and the size the
+ * page will see. `element` is the control that received them, absent in `paste`
+ * mode when the caller named no target and the paste went to the focus it found.
+ */
+export interface UploadReport extends ActionReport {
+  /** Which of the three ways the files went in. */
+  readonly mode: UploadMode
+  /** The files, in the order the caller named them. */
+  readonly files: readonly UploadFile[]
+}
+
+/**
+ * The options one upload may set.
+ *
+ * `target` is required by the two path-based modes 鈥?a file input to fill, or a
+ * control whose press opens the chooser 鈥?and optional for `paste`, where the
+ * focus is a legitimate place to send the event.
+ */
+export interface UploadOptions {
+  /** Which way the files go in; `input` when omitted. */
+  readonly mode?: UploadMode
+  /** The element the call names, when it names one. */
+  readonly target?: ElementTarget
+  /** How long `chooser` waits for the browser to report a file chooser. */
+  readonly timeoutMs?: number
+  /** The directory a relative file path is resolved against. */
+  readonly baseDir?: string
+  /** How to answer a dialog the upload opens. */
+  readonly dialog?: DialogPolicy
+}
 
 /** One `DOM.describeNode` result, as far as this plugin reads it. */
 interface DomNode {
@@ -1772,6 +1842,36 @@ const PASTE_HANDLED = 'handled'
 const PASTE_INSERTED = 'inserted'
 
 /**
+ * The plain text a piece of markup says.
+ *
+ * A paste carries both halves, and the plain one is the fallback: an editor that
+ * takes no paste at all gets it inserted as characters, and the readback compares
+ * what the field holds against it. It is deliberately small rather than a parser
+ * — strip the tags, keep where the block boundaries were, decode the handful of
+ * entities that stand for a character — because the page is what renders the
+ * markup and this only has to be legible text.
+ * @param html - the markup the caller wrote.
+ * @returns the text a person would read, with blocks on their own lines.
+ */
+export function stripHtml(html: string): string {
+  return html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, ' ')
+    .replace(/<br\s*\/?>/giu, '\n')
+    .replace(/<\/(?:p|div|section|article|header|footer|blockquote|pre|li|tr|h[1-6])\s*>/giu, '\n')
+    .replace(/<[^>]*>/gu, '')
+    .replace(/&nbsp;/giu, ' ')
+    .replace(/&lt;/giu, '<')
+    .replace(/&gt;/giu, '>')
+    .replace(/&quot;/giu, '"')
+    .replace(/&#0*39;/gu, "'")
+    .replace(/&amp;/giu, '&')
+    .replace(/[ \t\f\v]+/gu, ' ')
+    .replace(/ *\n */gu, '\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim()
+}
+
+/**
  * The in-page question "here is a paste: does anything in this editor want it".
  *
  * A rich-text editor — Draft.js, Lexical, ProseMirror, and the contenteditable
@@ -1791,18 +1891,24 @@ const PASTE_INSERTED = 'inserted'
  * command a real paste runs, in the focused element's own document, so
  * `mode: 'paste'` still writes into an ordinary field, including one inside a
  * same-origin frame.
- * @param value - the text the caller asked to insert.
+ * @param value - the plain-text half of the paste; it is what a page that takes
+ * no paste gets inserted, and what an editor without an HTML branch falls back to.
+ * @param html - the rich-text half, when the caller wrote one. It is set beside
+ * the text on the event's own clipboard, because an editor that understands
+ * markup reads that format and ignores the plain one.
  * @returns the expression to evaluate in the page.
  */
-export function pasteProbe(value: string): string {
+export function pasteProbe(value: string, html?: string): string {
   return `(() => {
     const text = ${JSON.stringify(value)}
+    const markup = ${html === undefined ? 'undefined' : JSON.stringify(html)}
     ${DEEP_ACTIVE_JS}
     const element = deepActive(globalThis.document.activeElement)
     if (element === null) return 'no-focus'
     let clipboardData = null
     try {
       clipboardData = new DataTransfer()
+      if (markup !== undefined && markup !== null) clipboardData.setData('text/html', markup)
       clipboardData.setData('text/plain', text)
     } catch {
       // A page that cannot build one still gets the event, just without data.
@@ -1839,6 +1945,120 @@ export function pasteProbe(value: string): string {
       return ${JSON.stringify(PASTE_INSERTED)}
     }
     return 'untouched'
+  })()`
+}
+
+/**
+ * The in-page question "is this element a file input that can take these files".
+ *
+ * The answer is asked of the element rather than read from the accessibility
+ * tree, because the tree does not describe a hidden `<input type="file">` at all
+ * — which is exactly how most pages take an upload. `el.type` and `el.disabled`
+ * are properties, so this also sees a control whose type or disabled state was
+ * set by script and never written to an attribute.
+ * @returns the function to call on the element the caller named.
+ */
+export function fileInputProbe(): string {
+  return `function () {
+    const element = this.nodeType === 1 ? this : this.parentElement
+    if (element === null || element === undefined) return { kind: 'not-input' }
+    const tag = String(element.tagName === undefined ? '' : element.tagName).toLowerCase()
+    if (tag !== 'input') return { kind: 'not-input', tag }
+    const type = String(element.type === undefined ? '' : element.type).toLowerCase()
+    if (type !== 'file') return { kind: 'not-file', type }
+    if (element.disabled === true) return { kind: 'disabled' }
+    return { kind: 'file', multiple: element.multiple === true }
+  }`
+}
+
+/** What a page answered about a file input. */
+interface FileInputAnswer {
+  /** Whether it is a usable file input, and why not when it is not. */
+  readonly kind: 'file' | 'not-input' | 'not-file' | 'disabled'
+  /** Whether it takes several files, when it is a file input. */
+  readonly multiple?: boolean
+  /** The tag it actually is, when it is not an input. */
+  readonly tag?: string
+  /** The input type it actually has, when it is an input that is not a file one. */
+  readonly type?: string
+}
+
+/**
+ * Read what a page answered about a file input.
+ * @param value - the value `Runtime.callFunctionOn` returned.
+ * @returns the answer, or `undefined` when the page said nothing this code can use.
+ */
+function readFileInput(value: unknown): FileInputAnswer | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const said = value as Record<string, unknown>
+  const kind = said['kind']
+  if (kind !== 'file' && kind !== 'not-input' && kind !== 'not-file' && kind !== 'disabled') return undefined
+  return {
+    kind,
+    ...said['multiple'] === true ? { multiple: true } : {},
+    ...typeof said['tag'] === 'string' ? { tag: said['tag'] } : {},
+    ...typeof said['type'] === 'string' ? { type: said['type'] } : {},
+  }
+}
+
+/**
+ * The in-page code that turns payloads into a paste event carrying real files.
+ *
+ * Emitted as a function rather than an expression because both callers need the
+ * same body: `paste` mode with a target calls it on that element, and `paste`
+ * mode without one calls it on the deep active element or the body. The bytes
+ * arrive as base64, which is the only shape the protocol can carry, and are
+ * decoded here into the `Uint8Array` a `File` is built from.
+ *
+ * The `DataTransfer` is the event's own, so the host clipboard is never read or
+ * written, and no URL is fetched: a strict CSP has nothing to refuse. What a page
+ * does with the files — an upload request, a preview — is the page's business.
+ * @returns the function to call with the payloads as its one argument.
+ */
+export function pasteFilesProbe(): string {
+  return `function (payloads) {
+    const element = this === null || this === undefined
+      ? null
+      : this.nodeType === 1 ? this : this.parentElement
+    if (element === null || element === undefined) return { kind: 'no-element' }
+    let transfer = null
+    try {
+      transfer = new DataTransfer()
+    } catch {
+      transfer = null
+    }
+    if (transfer === null) return { kind: 'no-transfer' }
+    for (const payload of payloads) {
+      const binary = atob(payload.base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+      transfer.items.add(new File([bytes], payload.name, { type: payload.mime }))
+    }
+    const event = new ClipboardEvent('paste', {
+      clipboardData: transfer,
+      bubbles: true,
+      cancelable: true,
+    })
+    element.dispatchEvent(event)
+    return { kind: 'dispatched', files: transfer.files.length, prevented: event.defaultPrevented === true }
+  }`
+}
+
+/**
+ * The expression that pastes files onto whatever the page has focused.
+ *
+ * The focus is resolved deeply for the same reason a text paste resolves it: an
+ * editor inside an open shadow root or a same-origin frame is what the caret is
+ * in, and the element the document names is the wrapper around it.
+ * @param payloads - the files, already read and base64-encoded.
+ * @returns the expression to evaluate in the page.
+ */
+export function pasteFilesExpression(payloads: readonly PastePayload[]): string {
+  return `(() => {
+    ${DEEP_ACTIVE_JS}
+    const element = deepActive(globalThis.document.activeElement) ?? globalThis.document.body
+    if (element === null || element === undefined) return { kind: 'no-element' }
+    return (${pasteFilesProbe()}).call(element, ${JSON.stringify(payloads)})
   })()`
 }
 
@@ -3499,61 +3719,91 @@ export class SessionBrowser implements SessionParticipant {
       const started = this.page
       const before = await this.stateOf(started)
       const cdp = this.cdpSession()
-      const { target: resolved, recovered, result } = await this.actOn(target, async (found) => {
-        const point = await this.pressPoint(cdp, found)
-        // Asked before anything is dispatched, and not something `force` can turn
-        // off: the page drops the press whatever the caller's intent is, so a
-        // "Clicked" here would be the success-shaped lie this whole layer exists
-        // to avoid (2026-09-29: a disabled button answered `Clicked button …`,
-        // while the sibling refusal for typing has named "it is disabled" since
-        // the previous round).
-        if (point.disabled) {
-          throw new Error(
-            `dsh-browser: ${elementName(found)} is disabled, so the page would ignore a press on it and `
-            + 'nothing was clicked; wait for the page to enable it, or take a new snapshot and act on an '
-            + 'element that can take the press (force does not bypass this, because the press would be '
-            + 'dropped either way)',
-          )
-        }
-        if (point.outside) {
-          throw new Error(
-            `dsh-browser: ${elementName(found)} is outside the viewport even after scrolling it into view, `
-            + 'so the click has nowhere to land; take a new snapshot and try again',
-          )
-        }
-        if (point.over !== undefined && options.force !== true) {
-          const handle = point.over.ref === undefined ? '' : ` [ref=${point.over.ref}]`
-          throw new Error(
-            `dsh-browser: the click would be received by ${elementName(point.over)}${handle}, not `
-            + `${elementName(found)}; pass force: true to click anyway, or take a new snapshot of what `
-            + 'is over it',
-          )
-        }
-        // Armed after the point is known and before the events are dispatched:
-        // a page that reacts inside its handler has nothing left to do by the
-        // time the protocol call returns.
-        const button = options.button ?? 'left'
-        // The pane draws this press where it lands. Emitted before the observer
-        // is armed, so the read between the observer and the events it watches
-        // is the one this click is about, not a viewport measurement.
-        await this.announce(options.double === true ? 'double' : 'click', point, cdp, started, button)
-        const watch = await this.armSettle(cdp, started)
-        // A double click is not two clicks: the second pair carries click count
-        // 2, which is the only thing that tells the page the two are one gesture.
-        const presses = options.double === true ? 2 : 1
-        await dispatchInput(cdp, { type: 'mouse', action: 'move', x: point.x, y: point.y })
-        for (let count = 1; count <= presses; count += 1) {
-          await dispatchInput(cdp, { type: 'mouse', action: 'down', x: point.x, y: point.y, button, clickCount: count })
-          await dispatchInput(cdp, { type: 'mouse', action: 'up', x: point.x, y: point.y, button, clickCount: count })
-        }
-        return { watch, obstructed: point.over }
-      })
+      const { target: resolved, recovered, result } = await this.actOn(target, async (found) =>
+        await this.pressElement(cdp, started, found, {
+          ...options.force === undefined ? {} : { force: options.force },
+          ...options.button === undefined ? {} : { button: options.button },
+          ...options.double === undefined ? {} : { double: options.double },
+        }))
       return await this.settle(before, {
         element: { role: resolved.role, name: resolved.name },
         recovered,
         ...result.obstructed === undefined ? {} : { obstructed: result.obstructed },
       }, result.watch)
     })
+  }
+
+  /**
+   * Press the point the page reports for one element.
+   *
+   * Shared by the ordinary click and by `mode: 'chooser'`, which has to register
+   * its file-chooser listener before the press and then let this run the same
+   * trusted gesture every other click uses. The observer is armed here, before
+   * the events, so a caller that goes on to change the page after the press
+   * (a chooser's `setFiles`) is watched from before the first of it.
+   * @param cdp - session attached to the active page.
+   * @param started - the page the press is about, for a marker's own read.
+   * @param found - the element the target resolved to.
+   * @param options - `force` presses even when the page says something else
+   * would receive it; `button` picks which button presses; `double` sends the
+   * two press-release pairs a page reads as one double click.
+   * @returns where to read what the page did, and what the page said was over the point.
+   * @throws {Error} when the element has no box, is disabled, is outside the
+   * viewport, or (without `force`) something else would receive the press.
+   */
+  private async pressElement(
+    cdp: CDPSession,
+    started: Page | undefined,
+    found: RefTarget,
+    options: { force?: boolean; button?: MouseButton; double?: boolean } = {},
+  ): Promise<{ watch: SettleWatch; obstructed?: ElementRef }> {
+    const point = await this.pressPoint(cdp, found)
+    // Asked before anything is dispatched, and not something `force` can turn
+    // off: the page drops the press whatever the caller's intent is, so a
+    // "Clicked" here would be the success-shaped lie this whole layer exists
+    // to avoid (2026-09-29: a disabled button answered `Clicked button …`,
+    // while the sibling refusal for typing has named "it is disabled" since
+    // the previous round).
+    if (point.disabled) {
+      throw new Error(
+        `dsh-browser: ${elementName(found)} is disabled, so the page would ignore a press on it and `
+        + 'nothing was clicked; wait for the page to enable it, or take a new snapshot and act on an '
+        + 'element that can take the press (force does not bypass this, because the press would be '
+        + 'dropped either way)',
+      )
+    }
+    if (point.outside) {
+      throw new Error(
+        `dsh-browser: ${elementName(found)} is outside the viewport even after scrolling it into view, `
+        + 'so the click has nowhere to land; take a new snapshot and try again',
+      )
+    }
+    if (point.over !== undefined && options.force !== true) {
+      const handle = point.over.ref === undefined ? '' : ` [ref=${point.over.ref}]`
+      throw new Error(
+        `dsh-browser: the click would be received by ${elementName(point.over)}${handle}, not `
+        + `${elementName(found)}; pass force: true to click anyway, or take a new snapshot of what `
+        + 'is over it',
+      )
+    }
+    // Armed after the point is known and before the events are dispatched:
+    // a page that reacts inside its handler has nothing left to do by the
+    // time the protocol call returns.
+    const button = options.button ?? 'left'
+    // The pane draws this press where it lands. Emitted before the observer
+    // is armed, so the read between the observer and the events it watches
+    // is the one this click is about, not a viewport measurement.
+    await this.announce(options.double === true ? 'double' : 'click', point, cdp, started, button)
+    const watch = await this.armSettle(cdp, started)
+    // A double click is not two clicks: the second pair carries click count
+    // 2, which is the only thing that tells the page the two are one gesture.
+    const presses = options.double === true ? 2 : 1
+    await dispatchInput(cdp, { type: 'mouse', action: 'move', x: point.x, y: point.y })
+    for (let count = 1; count <= presses; count += 1) {
+      await dispatchInput(cdp, { type: 'mouse', action: 'down', x: point.x, y: point.y, button, clickCount: count })
+      await dispatchInput(cdp, { type: 'mouse', action: 'up', x: point.x, y: point.y, button, clickCount: count })
+    }
+    return { watch, ...point.over === undefined ? {} : { obstructed: point.over } }
   }
 
   /**
@@ -3587,21 +3837,45 @@ export class SessionBrowser implements SessionParticipant {
    * there is no element to select the old value of, and guessing one from the
    * document's `activeElement` would be a claim about which element the caller
    * meant.
+   *
+   * Whether the field is cleared first depends on the mode: typing replaces what
+   * the field holds, while a paste goes where the caret is. A paste that cleared
+   * the editor first would delete the blocks and images an earlier call had put
+   * there — measured 2026-12-10, where a second `mode: "paste"` into a rich-text
+   * editor wiped the first paragraph and its uploaded picture — so the default is
+   * `false` for `paste` and `true` otherwise. An explicit `clear` still wins.
    * @param target - a ref from a snapshot of the current page, a locator to
    * resolve now, or `undefined` to leave the focus where it is.
    * @param value - the text to insert; empty inserts none.
    * @param options - whether to replace the current content, a key to press
-   * after, how the text goes in (`mode`), and how to answer a dialog either one
-   * opens.
+   * after, how the text goes in (`mode`), the rich-text markup to put beside it
+   * (`html`, paste only), and how to answer a dialog either one opens.
    * @returns the element that was typed into, where the page ended up, and what changed.
-   * @throws {Error} when the target names no element or several, or the page says
-   * the text would not land in it.
+   * @throws {Error} when the target names no element or several, when `html` is
+   * given without `mode: "paste"`, or the page says the text would not land in it.
    */
   async type(
     target: ElementTarget | undefined,
     value: string,
-    options: { clear?: boolean; key?: string; mode?: TypingMode; dialog?: DialogPolicy } = {},
+    options: {
+      clear?: boolean
+      key?: string
+      mode?: TypingMode
+      html?: string
+      dialog?: DialogPolicy
+    } = {},
   ): Promise<ActionReport> {
+    if (options.html !== undefined && options.mode !== 'paste') {
+      throw new Error(
+        'dsh-browser: browser_type was given html without mode: "paste"; html is the rich-text half '
+        + 'of a paste, so pass mode: "paste" or drop html',
+      )
+    }
+    // The paste fallback and the readback compare against the text a person
+    // would see: the caller's value when it wrote one, and the markup's own
+    // words when it did not.
+    const plain = options.html === undefined || value !== '' ? value : stripHtml(options.html)
+    const shouldClear = options.clear ?? (options.mode !== 'paste')
     return await this.underPolicy(options.dialog, async () => {
       await this.ensure()
       const started = this.page
@@ -3614,9 +3888,9 @@ export class SessionBrowser implements SessionParticipant {
       // call that names no element still writes where the caret is.
       let heldBefore: FieldReadback | null | undefined
       /** The readback this call reports, read immediately after the page settled. */
-      const readbackOf = async (): Promise<ActionReadback | undefined> => value === ''
+      const readbackOf = async (): Promise<ActionReadback | undefined> => plain === ''
         ? undefined
-        : actionReadback(heldBefore, await this.readField(cdp), value)
+        : actionReadback(heldBefore, await this.readField(cdp), plain)
       /**
        * Write the text and press the key, watching the page from before either.
        * @returns where to read what the page did about it.
@@ -3625,16 +3899,16 @@ export class SessionBrowser implements SessionParticipant {
         // Watching starts before the text does: a field that reacts by rewriting
         // itself — a filter redrawing its list — does it in the input event.
         const watch = await this.armSettle(cdp, started)
-        if (value !== '') {
-          if (options.mode === 'paste') await this.pasteInto(cdp, value)
-          else await dispatchInput(cdp, { type: 'text', text: value })
+        if (value !== '' || options.html !== undefined) {
+          if (options.mode === 'paste') await this.pasteInto(cdp, plain, options.html)
+          else if (value !== '') await dispatchInput(cdp, { type: 'text', text: value })
         }
         if (options.key !== undefined) await dispatchInput(cdp, { type: 'key', key: options.key })
         return watch
       }
       if (target === undefined) {
         // Nothing is replaced on this path, so "before the write" is here.
-        if (value !== '') heldBefore = await this.readField(cdp)
+        if (plain !== '') heldBefore = await this.readField(cdp)
         const report = await this.settle(before, {}, await write())
         const readback = await readbackOf()
         // A call that names no element is the one whose whole effect can be
@@ -3667,8 +3941,8 @@ export class SessionBrowser implements SessionParticipant {
           const centre = await this.centerOf(cdp, found)
           if (centre !== undefined) await this.announce('type', centre, cdp, started)
         }
-        if (value !== '') heldBefore = await this.readField(cdp)
-        if (options.clear !== false) await this.clearFocused(cdp)
+        if (plain !== '') heldBefore = await this.readField(cdp)
+        if (shouldClear) await this.clearFocused(cdp)
         return await write()
       })
       const report = await this.settle(before, {
@@ -3677,6 +3951,221 @@ export class SessionBrowser implements SessionParticipant {
       }, result)
       const readback = await readbackOf()
       return readback === undefined ? report : { ...report, readback }
+    })
+  }
+
+  /**
+   * Put local files into the page by filling an input, catching a chooser, or
+   * pasting them at the focus.
+   *
+   * The three ways exist because pages take files in three shapes, and none of
+   * them needs a loopback server or a script the page's CSP could refuse:
+   *
+   * - `input` fills an `<input type="file">` through the protocol. The element is
+   *   usually hidden — `display: none` is how a page draws its own upload button
+   *   — so it is resolved without the visibility preference an act on a drawn
+   *   element uses, and the protocol never needs a box to put a file in.
+   * - `chooser` presses a control and catches the file chooser that press opens.
+   *   The listener is registered *before* the press, because the chooser is
+   *   announced while the click handler is still running and a listener added
+   *   after would miss it.
+   * - `paste` reads the bytes here and dispatches a `ClipboardEvent` carrying
+   *   real `File`s at the element (or the focus). Nothing is fetched and nothing
+   *   is written to the host clipboard, so a strict CSP has nothing to block.
+   *
+   * Paths are resolved and `stat`ed before the page is touched: a missing file is
+   * one clear refusal, not an upload that half-ran. Relative paths are relative
+   * to `baseDir`, which the tool layer sets to the session's workspace.
+   * @param files - local paths, absolute or relative to `options.baseDir`.
+   * @param options - the mode, the element, the chooser budget, the base
+   * directory, and how to answer a dialog.
+   * @returns which way the files went in, the files as the page sees them, and
+   * the ordinary action report.
+   * @throws {Error} when a file is missing or is not a regular file, when the
+   * mode needs an element and none was named, when the element is not a usable
+   * file input or does not take that many files, or when no chooser opened.
+   */
+  async upload(files: readonly string[], options: UploadOptions = {}): Promise<UploadReport> {
+    const mode = options.mode ?? 'input'
+    const resolved = await resolveUploadFiles(files, options.baseDir)
+    if (mode !== 'paste' && options.target === undefined) {
+      throw new Error(
+        `dsh-browser: browser_upload in mode "${mode}" needs an element: pass a ref from `
+        + 'browser_snapshot, or role+name, text, or selector to find the input or the control to '
+        + 'press; only mode "paste" can go to whatever the page has focused',
+      )
+    }
+    const timeoutMs = mode === 'chooser' ? chooserBudget(options.timeoutMs) : CHOOSER_TIMEOUT_MS
+    // Only a paste reads the bytes; the path modes hand Chromium a path.
+    const payloads = mode === 'paste' ? await readPastePayloads(resolved) : []
+    return await this.underPolicy(options.dialog, async () => {
+      await this.ensure()
+      const started = this.page
+      const before = await this.stateOf(started)
+      const cdp = this.cdpSession()
+      if (mode === 'paste') {
+        return await this.pasteFiles(cdp, started, before, options.target, payloads, resolved)
+      }
+      const target = options.target
+      if (target === undefined) throw new Error('dsh-browser: browser_upload lost its element')
+      const { target: element, recovered, result } = await this.actOn(
+        target,
+        async (found): Promise<{ watch: SettleWatch; obstructed?: ElementRef }> => {
+          if (mode === 'input') {
+            const watch = await this.armSettle(cdp, started)
+            await this.setFileInput(cdp, found, resolved)
+            return { watch }
+          }
+          const page = this.requirePage()
+          // Registered before the press, and its rejection consumed here: a click
+          // that is refused must not leave an unhandled rejection behind, and the
+          // chooser is announced *while* the handler that opened it is running.
+          const pending = page.waitForEvent('filechooser', { timeout: timeoutMs }).catch(() => undefined)
+          try {
+            const pressed = await this.pressElement(cdp, started, found)
+            const chooser = await pending
+            if (chooser === undefined) {
+              throw new Error(
+                `dsh-browser: no file chooser opened within ${String(timeoutMs)} ms after clicking `
+                + `${elementName(found)}; if the page keeps a hidden <input type="file">, use mode: `
+                + '"input" with its selector instead',
+              )
+            }
+            await chooser.setFiles(resolved.map(file => file.path))
+            return {
+              watch: pressed.watch,
+              ...pressed.obstructed === undefined ? {} : { obstructed: pressed.obstructed },
+            }
+          } catch (error) {
+            // The listener's own `.catch` already consumed its rejection; this is
+            // only here so the promise cannot be read as forgotten.
+            void pending
+            throw error
+          }
+        },
+        mode === 'input' ? { preferVisible: false } : {},
+      )
+      return {
+        ...await this.settle(before, {
+          element: { role: element.role, name: element.name },
+          recovered,
+          ...result.obstructed === undefined ? {} : { obstructed: result.obstructed },
+        }, result.watch),
+        mode,
+        files: resolved,
+      }
+    })
+  }
+
+  /**
+   * Dispatch files at an element, or at the focus, as a paste.
+   * @param cdp - session attached to the active page.
+   * @param started - the page the call began on.
+   * @param before - what that page looked like then.
+   * @param target - the element the caller named, when it named one.
+   * @param payloads - the files, read and encoded.
+   * @param files - the same files, for the report.
+   * @returns the ordinary action report plus the mode and files.
+   * @throws {Error} when the page cannot build a transfer or the target is gone.
+   */
+  private async pasteFiles(
+    cdp: CDPSession,
+    started: Page | undefined,
+    before: PageState,
+    target: ElementTarget | undefined,
+    payloads: readonly PastePayload[],
+    files: readonly UploadFile[],
+  ): Promise<UploadReport> {
+    if (target === undefined) {
+      // Watching starts before the event: a page that inserts a preview from its
+      // own paste handler has finished by the time the protocol call returns.
+      const watch = await this.armSettle(cdp, started)
+      // The answer is not a condition: the event is either dispatched on an
+      // element the page has or it is not, and a page that ignores it is still a
+      // page the files were offered to.
+      await this.evaluateIn(cdp, pasteFilesExpression(payloads))
+      return { ...await this.settle(before, {}, watch), mode: 'paste', files }
+    }
+    const { target: element, recovered, result } = await this.actOn(target, async (found) => {
+      await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: found.backendNodeId }).catch(() => {})
+      const watch = await this.armSettle(cdp, started)
+      // The focus is taken when the page allows it, and the event is dispatched
+      // on the element either way: an editor that only listens on its own box
+      // still receives it, and one that reads the careted block finds the caret
+      // where the focus put it.
+      await cdp.send('DOM.focus', { backendNodeId: found.backendNodeId }).catch(() => {})
+      const said = await this.callOnElement(cdp, found, pasteFilesProbe(), [payloads])
+      if (typeof said === 'object' && said !== null && (said as Record<string, unknown>)['kind'] === 'no-transfer') {
+        throw new Error(
+          'dsh-browser: the page could not build a DataTransfer, so no paste event was dispatched; '
+          + 'take a new snapshot and check the element, or use mode: "input" if the page has a file input',
+        )
+      }
+      return { watch }
+    })
+    return {
+      ...await this.settle(before, {
+        element: { role: element.role, name: element.name },
+        recovered,
+      }, result.watch),
+      mode: 'paste',
+      files,
+    }
+  }
+
+  /**
+   * Fill an `<input type="file">` through the protocol.
+   *
+   * `DOM.setFileInputFiles` takes the element's backend id and the paths, so the
+   * input needs no box and no visibility — which is the whole point, because the
+   * input a page listens to is almost always hidden behind a styled button. The
+   * order of the array is the order the page sees, which is how a gallery keeps
+   * the cover first.
+   * @param cdp - session attached to the active page.
+   * @param target - the element the caller's target resolved to.
+   * @param files - the files to set.
+   * @throws {Error} when the element is not a file input, is disabled, or cannot
+   * hold that many files.
+   */
+  private async setFileInput(cdp: CDPSession, target: RefTarget, files: readonly UploadFile[]): Promise<void> {
+    const said = readFileInput(await this.callOnElement(cdp, target, fileInputProbe()))
+    if (said === undefined) {
+      throw new Error(
+        `dsh-browser: the page did not say whether ${elementName(target)} is a file input; nothing was `
+        + 'uploaded, so take a new snapshot and check the element',
+      )
+    }
+    if (said.kind === 'not-input') {
+      const tag = said.tag === undefined || said.tag === '' ? 'element' : `<${said.tag}>`
+      throw new Error(
+        `dsh-browser: ${elementName(target)} is a ${tag}, not an <input type="file">, so there is `
+        + 'nothing for mode: "input" to fill; name the file input with a selector, or use '
+        + 'mode: "chooser" if pressing this control opens the browser\'s file chooser',
+      )
+    }
+    if (said.kind === 'not-file') {
+      const type = said.type === undefined || said.type === '' ? '' : `[type="${said.type}"]`
+      throw new Error(
+        `dsh-browser: ${elementName(target)} is an <input${type}>, not an <input type="file">, so it `
+        + 'cannot take files; name the file input itself, or use mode: "chooser"',
+      )
+    }
+    if (said.kind === 'disabled') {
+      throw new Error(
+        `dsh-browser: ${elementName(target)} is disabled, so the page would ignore the files and `
+        + 'nothing was uploaded; wait for the page to enable it, or use mode: "chooser"',
+      )
+    }
+    if (files.length > 1 && said.multiple !== true) {
+      throw new Error(
+        `dsh-browser: ${elementName(target)} does not accept more than one file (it has no multiple `
+        + `attribute), and ${String(files.length)} were named; upload them one call at a time, or name `
+        + 'the input that takes several',
+      )
+    }
+    await cdp.send('DOM.setFileInputFiles', {
+      backendNodeId: target.backendNodeId,
+      files: files.map(file => file.path),
     })
   }
 
@@ -3720,12 +4209,14 @@ export class SessionBrowser implements SessionParticipant {
    * insert of the same characters, so a plain input is not a case `mode: 'paste'`
    * cannot serve.
    * @param cdp - session attached to the active page.
-   * @param value - the text to insert.
+   * @param value - the plain-text half of the paste, which is also the fallback
+   * for a page that takes no paste.
+   * @param html - the rich-text half, when the caller wrote one.
    */
-  private async pasteInto(cdp: CDPSession, value: string): Promise<void> {
-    const answer = await this.evaluateIn(cdp, pasteProbe(value)).catch(() => undefined)
+  private async pasteInto(cdp: CDPSession, value: string, html?: string): Promise<void> {
+    const answer = await this.evaluateIn(cdp, pasteProbe(value, html)).catch(() => undefined)
     if (answer === PASTE_HANDLED || answer === PASTE_INSERTED) return
-    await dispatchInput(cdp, { type: 'text', text: value })
+    if (value !== '') await dispatchInput(cdp, { type: 'text', text: value })
   }
 
   /**
@@ -3832,6 +4323,60 @@ export class SessionBrowser implements SessionParticipant {
   }
 
   /**
+   * Resolve the element a caller named and call one in-page function on it.
+   *
+   * `askElement` answers `undefined` for every kind of failure because a
+   * question can honestly have no answer. An action cannot: a paste that threw
+   * inside the page has to reach the caller as a refusal, not as a silent
+   * nothing, so the exception is read here and named. Arguments travel with the
+   * call because a payload — the files a paste carries — is too large to write
+   * into the source as a literal.
+   * @param cdp - session attached to the active page.
+   * @param target - the element the ref names.
+   * @param functionDeclaration - the function to call on it.
+   * @param args - JSON values to pass as its arguments.
+   * @returns what the page answered.
+   * @throws {Error} when the node cannot be resolved or the page threw.
+   */
+  private async callOnElement(
+    cdp: CDPSession,
+    target: RefTarget,
+    functionDeclaration: string,
+    args: readonly unknown[] = [],
+  ): Promise<unknown> {
+    const resolved = await cdp.send('DOM.resolveNode', { backendNodeId: target.backendNodeId })
+      .catch(() => undefined) as { object?: { objectId?: string } } | undefined
+    const objectId = resolved?.object?.objectId
+    if (objectId === undefined) {
+      throw new Error(
+        `dsh-browser: the page could not resolve ${elementName(target)}; take a new snapshot and try again`,
+      )
+    }
+    const answer = await cdp.send('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration,
+      arguments: args.map(value => ({ value })),
+      awaitPromise: true,
+      returnByValue: true,
+    }).catch((error: unknown) => {
+      throw new Error(
+        `dsh-browser: the page refused to act on ${elementName(target)}: ${protocolReason(error)}`,
+      )
+    }) as {
+      result?: { value?: unknown }
+      exceptionDetails?: { text?: string; exception?: { description?: string } }
+    } | undefined
+    const detail = answer?.exceptionDetails
+    if (detail !== undefined) {
+      throw new Error(
+        `dsh-browser: the page threw while acting on ${elementName(target)}: `
+        + `${detail.exception?.description ?? detail.text ?? 'the call failed'}`,
+      )
+    }
+    return answer?.result?.value
+  }
+
+  /**
    * Choose options on the `<select>` the element belongs to.
    * @param cdp - session attached to the active page.
    * @param target - the element the ref names.
@@ -3920,6 +4465,9 @@ export class SessionBrowser implements SessionParticipant {
    * somewhere the model did not name.
    * @param target - a ref from a snapshot, or a locator to resolve now.
    * @param run - the action, given the element it should act on.
+   * @param options - `preferVisible: false` keeps every candidate a locator
+   * matched, including the hidden ones a drawn-element action would drop; an
+   * upload uses it because the file input it fills is usually `display: none`.
    * @returns what the action acted on, whether it had to be found again, and
    * whatever the action itself produced.
    * @throws {Error} when the target names no element, names several, or when the
@@ -3928,13 +4476,14 @@ export class SessionBrowser implements SessionParticipant {
   private async actOn<T>(
     target: ElementTarget,
     run: (found: RefTarget) => Promise<T>,
+    options: { preferVisible?: boolean } = {},
   ): Promise<{ target: RefTarget; recovered: boolean; result: T }> {
-    const resolved = await this.resolveElement(target)
+    const resolved = await this.resolveElement(target, options)
     try {
       return { target: resolved, recovered: false, result: await run(resolved) }
     } catch (error) {
       if (!elementGone(error)) throw error
-      const healed = await this.healTarget(target, resolved)
+      const healed = await this.healTarget(target, resolved, options)
       if (healed === undefined) throw error
       return { target: healed, recovered: true, result: await run(healed) }
     }
@@ -3949,12 +4498,18 @@ export class SessionBrowser implements SessionParticipant {
    * would press an element the caller did not name, and reporting none would
    * describe a page that is not empty as empty.
    * @param target - a ref from a snapshot, or a locator.
+   * @param options - `preferVisible: false` skips the drawn-over-hidden choice,
+   * which is what a file input needs: the one a page listens to is hidden.
    * @returns the element to act on.
    * @throws {Error} when the ref is unknown, or the locator is not exactly one element.
    */
-  private async resolveElement(target: ElementTarget): Promise<RefTarget> {
+  private async resolveElement(
+    target: ElementTarget,
+    options: { preferVisible?: boolean } = {},
+  ): Promise<RefTarget> {
     if (typeof target === 'string') return this.nodeFor(target)
-    const candidates = await this.visibleCandidates(await this.locate(target))
+    const located = await this.locate(target)
+    const candidates = options.preferVisible === false ? located : await this.visibleCandidates(located)
     const only = candidates.length === 1 ? candidates[0] : undefined
     if (only !== undefined) return only
     throw candidates.length === 0
@@ -4096,12 +4651,18 @@ export class SessionBrowser implements SessionParticipant {
    * Find the element a target named, after the DOM node behind it went away.
    * @param target - the target to re-point.
    * @param stale - what the target named when it was resolved.
+   * @param options - the same choice `resolveElement` was given.
    * @returns the element's new DOM node, or `undefined` when the page no longer
    * answers the target with exactly one element.
    */
-  private async healTarget(target: ElementTarget, stale: RefTarget): Promise<RefTarget | undefined> {
+  private async healTarget(
+    target: ElementTarget,
+    stale: RefTarget,
+    options: { preferVisible?: boolean } = {},
+  ): Promise<RefTarget | undefined> {
     if (typeof target === 'string') return await this.findAgain(target, stale)
-    const candidates = await this.visibleCandidates(await this.locate(target).catch(() => []))
+    const located = await this.locate(target).catch(() => [] as Located[])
+    const candidates = options.preferVisible === false ? located : await this.visibleCandidates(located)
     // Only a single answer is safe to retry on: acting on the first of several
     // would land somewhere the caller did not name, which is the trade the
     // refusal in `resolveElement` already made.

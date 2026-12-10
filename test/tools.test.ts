@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actionText, changedText, changesText, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, waitBudget, waitCondition, waitText } from '../src/tools/index.ts'
+import { actionText, changedText, changesText, consoleText, evaluateText, readable, shotBlocks, shotText, snapshotText, tabsActionText, tabsText, uploadText, waitBudget, waitCondition, waitText } from '../src/tools/index.ts'
 import type { ActionReport, TabSummary } from '../src/browser/session-browser.ts'
 import type { ImageRef } from '../src/tools/attach.ts'
 
@@ -611,6 +611,40 @@ test('an evaluated result that fits says nothing about files', () => {
   assert.doesNotMatch(evaluateText({ result: 'ok' }), /file/)
 })
 
+test('an uploaded file result names the mode, the files, and what the page did', () => {
+  const text = uploadText({
+    ...report({
+      changed: ['dom'],
+      mutations: 2,
+      element: { role: 'input', name: 'cover' },
+    }),
+    mode: 'input',
+    files: [
+      { name: 'cover.png', path: 'C:\\work\\cover.png', mime: 'image/png', bytes: 2048 },
+      { name: 'photo.jpg', path: 'C:\\work\\photo.jpg', mime: 'image/jpeg', bytes: 1024 * 1024 },
+    ],
+    tabs: TABS,
+  })
+  // The mode is the first thing a caller checks: a chooser and a paste fail in
+  // different places, and the page itself may look identical either way.
+  assert.match(text, /^Uploaded 2 files with mode "input" into input "cover":/)
+  assert.match(text, /cover\.png \(image\/png, 2\.0 KiB\) — C:\\work\\cover\.png/)
+  assert.match(text, /photo\.jpg \(image\/jpeg, 1\.0 MiB\)/)
+  assert.match(text, /The page changed: dom\./)
+  assert.match(text, /\[active\] target-1 https:\/\/example\.test\/second/)
+})
+
+test('an upload with no named element reads as a pasted file rather than as a missing one', () => {
+  const text = uploadText({
+    ...report({ changed: ['dom'] }),
+    mode: 'paste',
+    files: [{ name: 'pixel.png', path: 'C:\\work\\pixel.png', mime: 'image/png', bytes: 12 }],
+    tabs: TABS,
+  })
+  assert.match(text, /^Uploaded 1 file with mode "paste":/)
+  assert.doesNotMatch(text, /the element/)
+})
+
 test('an evaluated result carries a dialog the page opened while it ran', () => {
   const text = evaluateText({
     result: 'ok',
@@ -618,3 +652,4 @@ test('an evaluated result carries a dialog the page opened while it ran', () => 
   })
   assert.match(text, /^ok\n\nA confirm dialog asked "Leave\?" and was accepted\./)
 })
+
