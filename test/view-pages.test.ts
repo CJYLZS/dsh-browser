@@ -16,7 +16,7 @@ import type { WebSocket } from 'ws'
 import { registerPages } from '../src/view/pages.ts'
 import { attach } from '../src/view/server.ts'
 import { fakeLauncher, type FakeLaunch } from './support/browser.ts'
-import { fakeRouteContext, type FakeRoute } from './support/routes.ts'
+import { fakeRouteContext, hostPeer, type FakeRoute } from './support/routes.ts'
 
 /** A request body, as the client sends it. */
 type Body = Record<string, unknown>
@@ -81,24 +81,38 @@ interface Harness {
    * Send one body to the route.
    * @param body - the JSON body.
    * @param method - the HTTP method; `POST` unless given.
+   * @param peer - a peer as a 0.3.x host's central gate passes one; omit it to call the route as a 0.2.x host does.
    * @returns what the route answered.
    */
-  send(body: Body, method?: string): Promise<Answer>
+  send(body: Body, method?: string, peer?: unknown): Promise<Answer>
   /** The pages the fixture session's browser holds. */
   tabs(): readonly { targetId?: string; active: boolean; url: string }[]
 }
 
+/** What a registered page route is configured with. */
+interface RegisteredOptions {
+  /** Status the connection's trust check answers, if it refuses. */
+  readonly rejection?: number
+  /** When given, the webserver refuses the registration with this error. */
+  readonly failRegistration?: Error
+  /** A hand-built `connection` service, for the shapes a release may ship. */
+  readonly connection?: unknown
+}
+
 /**
  * Register the route on a context that records what it owns.
- * @param rejection - the status the connection's trust check answers, if any.
- * @param failRegistration - when given, the webserver refuses the registration.
+ * @param options - the trust check's shape and answer, and an optional registration failure.
  * @returns the route and its pool.
  */
-function registered(rejection?: number, failRegistration?: Error): Harness {
+function registered(options: RegisteredOptions = {}): Harness {
   const launch = fakeLauncher()
   const logger = { info: () => {}, warn: () => {} } as unknown as Context['logger']
   const pool = new BrowserPool(plainConfig(Config({})), logger, launch.launch, async () => true)
-  const fake = fakeRouteContext({ ...rejection === undefined ? {} : { rejection }, ...failRegistration === undefined ? {} : { failRegistration } })
+  const fake = fakeRouteContext({
+    ...options.rejection === undefined ? {} : { rejection: options.rejection },
+    ...options.failRegistration === undefined ? {} : { failRegistration: options.failRegistration },
+    ...options.connection === undefined ? {} : { connection: options.connection },
+  })
   registerPages(fake.ctx, pool)
   const route = fake.routes[0]
   assert.ok(route !== undefined, 'the route was never registered')
@@ -107,7 +121,7 @@ function registered(rejection?: number, failRegistration?: Error): Harness {
     pool,
     launch,
     tabs: () => pool.peek('session-a')?.status().tabs ?? [],
-    async send(body, method = 'POST') {
+    async send(body, method = 'POST', peer?: unknown) {
       const chunks = [Buffer.from(JSON.stringify(body))]
       const request = {
         method,
@@ -119,7 +133,7 @@ function registered(rejection?: number, failRegistration?: Error): Harness {
         writeHead: (status: number) => { answer.status = status },
         end: (payload?: string) => { answer.text = payload },
       }
-      await route.handler(request, response)
+      await route.handler(request, response, peer)
       return answer
     },
   }
@@ -139,6 +153,10 @@ test('the page route lives while the plugin is loaded and is gone when it unload
   assert.deepEqual(fake.warnings, [])
   fake.unload()
   assert.deepEqual(fake.routes, [], 'unloading left the route registered')
+})
+
+test('the page route declares the central gate it needs', () => {
+  assert.equal(registered().route.auth, 'required')
 })
 
 test('a refused registration warns with the path instead of failing silently', () => {
@@ -278,8 +296,50 @@ test('the route refuses a method it does not serve', async () => {
 })
 
 test('the route carries the connection trust check', async () => {
-  const h = registered(403)
+  // No `peer` is passed, so this takes the 0.2.x path: the route's own
+  // connection check answers.
+  const h = registered({ rejection: 403 })
   const answer = await h.send({ action: 'open', sessionId: 'session-a', request: 'tab-1' })
   assert.deepEqual(answer, { status: 403, text: 'Forbidden' })
   assert.equal(h.launch.browsers.length, 0, 'an untrusted ask reached the pool')
+})
+
+test('a peer from the 0.3.x central gate is let through without ever calling admit', async () => {
+  // On 0.3.x there is no `connection.requestRejection`, and `connection.admit`
+  // is a Provider pass over a `WebAuthRequest`: fed this route's bare request
+  // it throws before any header is written (the HTTP 400 that kept the
+  // sidebar from opening). A handler handed the gate's `peer` must therefore
+  // not call it at all — and the ask still reaches the pool.
+  let admitCalls = 0
+  const h = registered({
+    connection: {
+      admit: () => {
+        admitCalls += 1
+        throw new Error('admit must not be called with a bare IncomingMessage')
+      },
+    },
+  })
+  const answer = await h.send({ action: 'open', sessionId: 'session-a', request: 'tab-1' }, 'POST', hostPeer)
+  assert.deepEqual(answer, { status: 200, text: JSON.stringify({ ok: true, targetId: 'target-0' }) })
+  assert.equal(h.launch.browsers.length, 1, 'the gated ask did not reach the pool')
+  assert.equal(admitCalls, 0, 'the 0.3.x path called connection.admit')
+})
+
+test('without a peer the route still runs the 0.2.x connection check', async () => {
+  // No `peer` is passed in any of these calls, as a 0.2.x host calls the handler.
+  const refusing = registered({ connection: { admit: () => ({ rejection: 403 }) } })
+  assert.deepEqual(
+    await refusing.send({ action: 'open', sessionId: 'session-a', request: 'tab-1' }),
+    { status: 403, text: 'Forbidden' },
+  )
+  assert.equal(refusing.launch.browsers.length, 0, 'an untrusted ask reached the pool')
+  const trusting = registered({ connection: { admit: () => ({ peer: { id: 'peer-1' } }) } })
+  assert.equal((await trusting.send({ action: 'open', sessionId: 'session-a', request: 'tab-1' })).status, 200)
+  // And with no trust check at all, the route fails closed rather than serving.
+  const unchecked = registered({ connection: {} })
+  assert.deepEqual(
+    await unchecked.send({ action: 'open', sessionId: 'session-a', request: 'tab-1' }),
+    { status: 403, text: 'Forbidden' },
+  )
+  assert.equal(unchecked.launch.browsers.length, 0, 'an unchecked ask reached the pool')
 })

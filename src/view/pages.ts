@@ -8,7 +8,12 @@
  * entry's pane exists to hold the page the ask produces, and the ask is what
  * makes it. A plain POST is the one channel both have, and the same trust check
  * the other routes carry is what stands between it and anything that can reach
- * the port.
+ * the port. That check is the host's central gate on DSH 0.3.x: the route
+ * declares `auth: 'required'`, the host authenticates before the handler runs
+ * and passes the `peer` in, and `rejectionOf` trusts it instead of calling
+ * `connection.admit` again with the bare request (which on 0.3.x throws before
+ * any header is written and surfaces as HTTP 400). On a 0.2.x host no `peer`
+ * is passed, so `rejectionOf` falls back to the connection check there.
  *
  * What an ask means is the host's to decide, not the client's: one page among
  * several closes alone and the last one stops the browser — Chrome exits when
@@ -23,7 +28,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
-import { refusalText, registerRoute, rejectionOf } from './route.ts'
+import { refusalText, registerRoute, registerWebRoute, rejectionOf } from './route.ts'
 
 /** Path a page is opened and closed through. */
 export const PAGES_PATH = '/dsh-browser/pages'
@@ -57,11 +62,12 @@ export type PageRequest =
  * @param pool - the browsers whose pages are opened and closed.
  */
 export function registerPages(ctx: Context, pool: BrowserPool): void {
-  registerRoute(ctx, PAGES_PATH, () => ctx.webServer.register({
+  registerRoute(ctx, PAGES_PATH, () => registerWebRoute(ctx, {
     kind: 'exact',
     path: PAGES_PATH,
-    handler: async (request, response) => {
-      const rejection = rejectionOf(ctx, request)
+    auth: 'required',
+    handler: async (request, response, peer) => {
+      const rejection = rejectionOf(ctx, request, peer)
       if (rejection !== undefined) {
         response.writeHead(rejection, { 'Content-Type': 'text/plain' })
         response.end(refusalText(rejection))

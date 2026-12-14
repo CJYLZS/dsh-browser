@@ -12,17 +12,22 @@
  * conversation, and what it has to show is which browsers exist and what they
  * are running with.
  *
- * The route is owned by this plugin, so like the viewer route it carries its own
- * trust check: the webserver's ordinary route path runs none, and a route that
- * skipped it would report what the user is browsing to anything that can reach
- * the port.
+ * The route declares `auth: 'required'`. On DSH 0.3.x the host's central
+ * authentication gate verifies the caller before this handler runs and passes
+ * the authenticated `peer` in, and `rejectionOf` trusts that verdict rather
+ * than checking again — on 0.3.x a second `connection.admit` call fed the bare
+ * request throws before any header is written and surfaces as HTTP 400. On a
+ * 0.2.x host no `peer` is passed and the webserver's ordinary route path runs
+ * no check of its own, so `rejectionOf` falls back to the connection check;
+ * with neither, the route refuses rather than report what the user is
+ * browsing to anything that can reach the port.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
 import { SessionLabels } from './labels.ts'
-import { refusalText, registerRoute, rejectionOf } from './route.ts'
+import { refusalText, registerRoute, registerWebRoute, rejectionOf } from './route.ts'
 
 /** Path the settings page reads the live browser state from. */
 export const STATUS_PATH = '/dsh-browser/status'
@@ -36,11 +41,12 @@ export function registerStatus(ctx: Context, pool: BrowserPool): void {
   // One cache for the route's lifetime: the page polls, and reading a session's
   // title means folding its log.
   const labels = new SessionLabels(ctx)
-  registerRoute(ctx, STATUS_PATH, () => ctx.webServer.register({
+  registerRoute(ctx, STATUS_PATH, () => registerWebRoute(ctx, {
     kind: 'exact',
     path: STATUS_PATH,
-    handler: async (request, response) => {
-      const rejection = rejectionOf(ctx, request)
+    auth: 'required',
+    handler: async (request, response, peer) => {
+      const rejection = rejectionOf(ctx, request, peer)
       if (rejection !== undefined) {
         response.writeHead(rejection, { 'Content-Type': 'text/plain' })
         response.end(refusalText(rejection))

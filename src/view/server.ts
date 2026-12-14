@@ -12,13 +12,18 @@
  * the tools act on; a viewer that names none watches the active page, which is
  * what a pane did before tabs named their pages.
  *
- * The route is owned by this plugin, which means the webserver hands it the
- * upgraded socket before any Connection check runs — the webserver's own
- * upgrade path only looks the route up and calls it. A route owner that skipped
- * the check would let anything that can reach the port drive the user's
- * browser, so the handler applies Connection's own rejection first, the same
- * call the gateway makes on its route: `isTrustedApiRequest` for the Host and
- * Origin fences, then browser authentication.
+ * The route declares `auth: 'required'`. On DSH 0.3.x the host's central
+ * authentication gate verifies the upgrade before this handler runs and
+ * passes the authenticated `peer` as its fourth argument, and `rejectionOf`
+ * trusts that verdict — checking again with `connection.admit` fed the bare
+ * request would throw here and the webserver would destroy the socket before
+ * any viewer attaches. On a 0.2.x host no `peer` is passed and the webserver
+ * hands the upgraded socket over before any Connection check runs — its own
+ * upgrade path only looks the route up and calls it — so the handler then
+ * applies Connection's own rejection first, the same call the gateway makes
+ * on its route: `isTrustedApiRequest` for the Host and Origin fences, then
+ * browser authentication. A route owner that skipped that check on 0.2.x
+ * would let anything that can reach the port drive the user's browser.
  */
 import type { IncomingMessage } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
@@ -28,7 +33,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type { BrowserPool } from '../browser/pool.ts'
 import type { SessionBrowser } from '../browser/session-browser.ts'
 import type { InputMessage } from '../browser/input.ts'
-import { refusalText, registerRoute, rejectionOf } from './route.ts'
+import { refusalText, registerRoute, registerWebUpgradeRoute, rejectionOf } from './route.ts'
 
 /** Path the Sidebar viewer connects to, with the session it watches as a query parameter. */
 export const STREAM_PATH = '/dsh-browser/stream'
@@ -61,10 +66,11 @@ function viewerOf(request: IncomingMessage): { session?: string; page?: string }
  */
 export function registerStream(ctx: Context, pool: BrowserPool): void {
   const server = new WebSocketServer({ noServer: true })
-  registerRoute(ctx, STREAM_PATH, () => ctx.webServer.registerUpgrade({
+  registerRoute(ctx, STREAM_PATH, () => registerWebUpgradeRoute(ctx, {
     path: STREAM_PATH,
-    handler: (request, socket, head) => {
-      const rejection = rejectionOf(ctx, request)
+    auth: 'required',
+    handler: (request, socket, head, peer) => {
+      const rejection = rejectionOf(ctx, request, peer)
       if (rejection !== undefined) {
         socket.write(
           `HTTP/1.1 ${rejection} ${refusalText(rejection)}\r\n`

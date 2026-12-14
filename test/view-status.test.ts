@@ -14,7 +14,7 @@ import { BrowserPool } from '../src/browser/pool.ts'
 import { plainConfig, Config } from '../src/config.ts'
 import { registerStatus, STATUS_PATH } from '../src/view/status.ts'
 import { fakeLauncher } from './support/browser.ts'
-import { fakeRouteContext, type FakeRoute, type FakeRouteOptions } from './support/routes.ts'
+import { fakeRouteContext, hostPeer, type FakeRoute, type FakeRouteOptions } from './support/routes.ts'
 
 /** What the route answered. */
 interface Answer {
@@ -31,9 +31,10 @@ interface Harness {
   /**
    * Call the route.
    * @param method - the HTTP method; `GET` unless given.
+   * @param peer - a peer as a 0.3.x host's central gate passes one; omit it to call the route as a 0.2.x host does.
    * @returns what it answered.
    */
-  get(method?: string): Promise<Answer>
+  get(method?: string, peer?: unknown): Promise<Answer>
   /** Unload the plugin, as a reload or an uninstall does. */
   unload(): void
 }
@@ -54,19 +55,23 @@ function registered(options: FakeRouteOptions = {}): Harness {
   assert.equal(route.path, STATUS_PATH)
   return {
     route,
-    async get(method = 'GET') {
+    async get(method = 'GET', peer?: unknown) {
       const request = { method, headers: {} }
       const answer: { status: number; text: string | undefined } = { status: 0, text: undefined }
       const response = {
         writeHead: (status: number) => { answer.status = status },
         end: (payload?: string) => { answer.text = payload },
       }
-      await route.handler(request, response)
+      await route.handler(request, response, peer)
       return answer
     },
     unload: fake.unload,
   }
 }
+
+test('the status route declares the central gate it needs', () => {
+  assert.equal(registered().route.auth, 'required')
+})
 
 test('the status route reports the browsers to the page it trusts', async () => {
   const h = registered()
@@ -77,7 +82,29 @@ test('the status route reports the browsers to the page it trusts', async () => 
   assert.deepEqual(body.instances, [], 'no browser was started, so the report lists none')
 })
 
+test('a peer from the 0.3.x central gate is let through without ever calling admit', async () => {
+  // On 0.3.x there is no `connection.requestRejection`, and `connection.admit`
+  // is a Provider pass over a `WebAuthRequest`: fed this route's bare request
+  // it throws before any header is written (the HTTP 400 that kept the
+  // sidebar from opening). A handler handed the gate's `peer` must therefore
+  // not call it at all.
+  let admitCalls = 0
+  const h = registered({
+    connection: {
+      admit: () => {
+        admitCalls += 1
+        throw new Error('admit must not be called with a bare IncomingMessage')
+      },
+    },
+  })
+  const answer = await h.get('GET', hostPeer)
+  assert.equal(answer.status, 200)
+  assert.equal(admitCalls, 0, 'the 0.3.x path called connection.admit')
+})
+
 test('an untrusted caller is refused and reads no browsing', async () => {
+  // No `peer` is passed, so these calls take the 0.2.x path: the route's own
+  // connection check answers.
   for (const [rejection, text] of [[401, 'Unauthorized'], [403, 'Forbidden']] as const) {
     const h = registered({ rejection })
     assert.deepEqual(await h.get(), { status: rejection, text })

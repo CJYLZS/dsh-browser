@@ -6,8 +6,26 @@
  * both halves — what was registered and what unloading removed — so a test can
  * assert that a route is there while the plugin runs and gone after it unloads,
  * without a webserver or a browser.
+ *
+ * The fake also speaks both host generations, so a test picks one by how it
+ * calls the handler. Passing a `peer` as the handler's last argument is the
+ * DSH 0.3.x centralized gate (which authenticated the caller before calling
+ * the handler, after the registration declared `auth: 'required'`); omitting
+ * it is the 0.2.x host, which passes no `peer` and leaves the plugin's own
+ * connection check to run. The recorded routes keep the `auth` they were
+ * registered with, so that declaration itself is assertable. See
+ * {@link hostPeer}.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { RouteAuth } from '../../src/view/route.ts'
+
+/**
+ * A peer as a 0.3.x host passes one to a handler whose registration declared
+ * `auth: 'required'` — i.e. a caller the central gate already authenticated.
+ * Pass it as the handler's last argument to simulate that host; pass nothing
+ * to simulate a 0.2.x host instead.
+ */
+export const hostPeer = { id: 'authenticated-peer' }
 
 /** One HTTP route, as the webserver holds it. */
 export interface FakeRoute {
@@ -15,25 +33,31 @@ export interface FakeRoute {
   readonly kind: 'exact' | 'prefix'
   /** Pathname, as registered. */
   readonly path: string
+  /** Authentication gate, as registered — `undefined` when none was declared. */
+  readonly auth?: RouteAuth
   /**
    * Answer one request.
    * @param request - the request to answer.
    * @param response - the response to write.
+   * @param peer - the already-authenticated peer a 0.3.x host passes; omit for a 0.2.x host.
    */
-  handler(request: unknown, response: unknown): void | Promise<void>
+  handler(request: unknown, response: unknown, peer?: unknown): void | Promise<void>
 }
 
 /** One HTTP upgrade route, as the webserver holds it. */
 export interface FakeUpgrade {
   /** Pathname, as registered. */
   readonly path: string
+  /** Authentication gate, as registered — `undefined` when none was declared. */
+  readonly auth?: RouteAuth
   /**
    * Take over one upgrade request's socket.
    * @param request - the upgrade request.
    * @param socket - the raw socket, before any protocol is chosen.
    * @param head - bytes already read from it.
+   * @param peer - the already-authenticated peer a 0.3.x host passes; omit for a 0.2.x host.
    */
-  handler(request: unknown, socket: unknown, head: unknown): void
+  handler(request: unknown, socket: unknown, head: unknown, peer?: unknown): void
 }
 
 /** The services the view routes read, plus the loader's effect bookkeeping. */

@@ -15,7 +15,7 @@ import { BrowserPool } from '../src/browser/pool.ts'
 import { plainConfig, Config, type BrowserConfig } from '../src/config.ts'
 import { attach, registerStream, STREAM_PATH } from '../src/view/server.ts'
 import { fakeLauncher, type FakeLaunch, type FakePage } from './support/browser.ts'
-import { fakeRouteContext } from './support/routes.ts'
+import { fakeRouteContext, hostPeer, type FakeUpgrade } from './support/routes.ts'
 
 /** One frame's worth of payload, as Chrome sends it. */
 const FRAME = { data: Buffer.from('jpeg').toString('base64'), sessionId: 1, metadata: { deviceWidth: 10, deviceHeight: 10 } }
@@ -53,6 +53,25 @@ function poolWith(config: Partial<BrowserConfig> = {}): { pool: BrowserPool; lau
   const logger = { info: () => {}, warn: () => {} } as unknown as Context['logger']
   const pool = new BrowserPool(plainConfig(Config(config)), logger, launch.launch, async () => true)
   return { pool, launch }
+}
+
+/**
+ * Call an upgrade handler over a recording socket.
+ * @param upgrade - the registered upgrade route.
+ * @param url - the request URL the viewer named.
+ * @param peer - a peer as a 0.3.x host's central gate passes one; omit it to call the handler as a 0.2.x host does.
+ * @returns what the handler wrote to the socket, and whether it destroyed it.
+ */
+function callUpgrade(upgrade: FakeUpgrade, url: string, peer?: unknown): { written: string[]; state: { destroyed: boolean } } {
+  const written: string[] = []
+  const state = { destroyed: false }
+  upgrade.handler(
+    { url, headers: {} },
+    { write: (text: string) => { written.push(text) }, destroy: () => { state.destroyed = true } },
+    Buffer.alloc(0),
+    peer,
+  )
+  return { written, state }
 }
 
 /** A socket that records what crossed it, as the route's only client. */
@@ -107,6 +126,7 @@ test('the viewer route lives while the plugin is loaded and is gone when it unlo
   const { pool } = poolWith()
   registerStream(fake.ctx, pool)
   assert.deepEqual(fake.upgrades.map(route => route.path), [STREAM_PATH])
+  assert.equal(fake.upgrades[0]?.auth, 'required', 'the viewer route did not declare the central gate it needs')
   assert.deepEqual(fake.warnings, [])
   fake.unload()
   assert.deepEqual(fake.upgrades, [], 'unloading left the upgrade route registered')
@@ -123,8 +143,9 @@ test('a refused upgrade registration warns with the path instead of failing sile
 })
 
 test('an untrusted upgrade is refused before any socket becomes a viewer', () => {
-  // The webserver hands the upgraded socket to this route before any Connection
-  // check runs, so the route's own refusal is the only one there is.
+  // No `peer` is passed, so this is the 0.2.x path: the webserver hands the
+  // upgraded socket to this route before any Connection check runs, so the
+  // route's own refusal is the only one there is.
   const fake = fakeRouteContext({ rejection: 403 })
   const { pool } = poolWith()
   registerStream(fake.ctx, pool)
@@ -140,6 +161,72 @@ test('an untrusted upgrade is refused before any socket becomes a viewer', () =>
   assert.equal(destroyed, true, 'an untrusted socket was kept open')
   assert.match(String(written[0]), /^HTTP\/1\.1 403 Forbidden/)
   fake.unload()
+})
+
+test('a peer from the 0.3.x central gate is let through without ever calling admit', () => {
+  // On 0.3.x there is no `connection.requestRejection`, and `connection.admit`
+  // is a Provider pass over a `WebAuthRequest`: fed this handler's bare request
+  // it throws, and the webserver destroys the socket — the sidebar never opens.
+  // A handler handed the gate's `peer` must therefore not call it at all.
+  //
+  // The request names no session, so getting past the gate is observable as
+  // the handler's own 400 for a viewer that named none (not a 403 refusal, and
+  // no throw) — without reaching `handleUpgrade`, which needs a real socket.
+  // What a viewer that gets past this point is sent is covered through
+  // `attach` below.
+  let admitCalls = 0
+  const fake = fakeRouteContext({
+    connection: {
+      admit: () => {
+        admitCalls += 1
+        throw new Error('admit must not be called with a bare IncomingMessage')
+      },
+    },
+  })
+  const { pool } = poolWith()
+  registerStream(fake.ctx, pool)
+  const upgrade = fake.upgrades[0]
+  assert.ok(upgrade !== undefined)
+  assert.equal(upgrade.auth, 'required')
+  const { written, state } = callUpgrade(upgrade, '/dsh-browser/stream', hostPeer)
+  assert.equal(admitCalls, 0, 'the 0.3.x path called connection.admit')
+  assert.match(String(written[0]), /^HTTP\/1\.1 400 Bad Request/)
+  assert.equal(state.destroyed, true, 'a viewer that named no session was kept open')
+  fake.unload()
+})
+
+test('without a peer the upgrade still runs the 0.2.x connection check', () => {
+  // No `peer` is passed in any of these calls, as a 0.2.x host calls the handler.
+  const attempt = (connection: unknown, url: string): { written: string[]; state: { destroyed: boolean } } => {
+    const fake = fakeRouteContext({ connection })
+    const { pool } = poolWith()
+    registerStream(fake.ctx, pool)
+    const upgrade = fake.upgrades[0]
+    assert.ok(upgrade !== undefined)
+    try {
+      return callUpgrade(upgrade, url)
+    } finally {
+      fake.unload()
+    }
+  }
+  const refusing = attempt({ admit: () => ({ rejection: 403 }) }, '/dsh-browser/stream?session=session-a')
+  assert.match(String(refusing.written[0]), /^HTTP\/1\.1 403 Forbidden/)
+  assert.equal(refusing.state.destroyed, true, 'an untrusted socket was kept open')
+  // An admitting connection gets the handler past the gate, to its own
+  // refusal of a viewer that named no session.
+  let admitCalls = 0
+  const trusting = attempt({
+    admit: () => {
+      admitCalls += 1
+      return { peer: { id: 'peer-1' } }
+    },
+  }, '/dsh-browser/stream')
+  assert.match(String(trusting.written[0]), /^HTTP\/1\.1 400 Bad Request/)
+  assert.equal(admitCalls, 1, 'the 0.2.x path did not consult connection.admit')
+  // And with no trust check at all, the handler fails closed rather than serving.
+  const unchecked = attempt({}, '/dsh-browser/stream?session=session-a')
+  assert.match(String(unchecked.written[0]), /^HTTP\/1\.1 403 Forbidden/)
+  assert.equal(unchecked.state.destroyed, true, 'an unchecked socket was kept open')
 })
 
 test('a viewer that names no session is refused, and still no viewer is attached', () => {
